@@ -8614,3 +8614,7 @@ app.register_blueprint(avisos_bp)
 # ── Plantillas de WhatsApp para avisos a clientes (Content API de Twilio) ────
 from plantillas import plantillas_bp
 app.register_blueprint(plantillas_bp)
+
+# ── Endpoint MCP de solo lectura: partes, resúmenes y vehículos (MCP_TOKEN) ──
+from mcp_server import crear_mcp_bp
+app.register_blueprint(crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario))
