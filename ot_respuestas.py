@@ -206,7 +206,30 @@ def avisar_operario(ot, telefono, operario, centro, trabajo, prioridad='', aviso
             res['ventana_cerrada'] = True
     except Exception as e:
         print(f'No se pudo comprobar el envío {msg.sid}: {e}', flush=True)
+    copia_supervisor(operario, tel, ot, texto_aviso(operario, ot, centro, trabajo, prioridad, aviso, notas), res)
     return res
+
+
+def copia_supervisor(nombre, tel, ot, texto, res):
+    """Manda a Alberto (SUPERVISOR_WA) por el bot una copia de cada aviso enviado y si llegó."""
+    sup = limpiar_numero(os.environ.get('SUPERVISOR_WA', 'whatsapp:+34690875940'))
+    if not sup or sup == tel:
+        return
+    st = str(res.get('status') or '')
+    if res.get('ventana_cerrada'):
+        estado = '⚠️ No le ha llegado: WhatsApp exige la plantilla aprobada. La app se lo envía desde tu móvil.'
+    elif st in ('failed', 'undelivered'):
+        estado = f'⚠️ No le ha llegado ({st}).'
+    elif st in ('delivered', 'read'):
+        estado = '✅ Entregado.'
+    else:
+        estado = f'Estado: {st or "enviado"}.'
+    cuerpo = f'📤 *Copia* · OT {ot} → {nombre} (+{tel})\n{estado}\n\n{texto}'
+    try:
+        _client().messages.create(from_=os.environ.get('TWILIO_WA_NUMBER', 'whatsapp:+19784402048'),
+                                  to=f'whatsapp:+{sup}', body=cuerpo[:1600])
+    except Exception as e:
+        print(f'No se pudo mandar la copia de la OT {ot} a Alberto: {e}', flush=True)
 
 
 def estado_envio(sid):
@@ -265,6 +288,7 @@ def avisar_responsable(ot, tipo, telefono, nombre, centro, trabajo, operario='',
     finally:
         conn.close()
     print(f'Aviso responsable OT {ot} ({tipo}) -> +{tel}: {res["status"]} plantilla={res["plantilla"]}', flush=True)
+    copia_supervisor(nombre, tel, ot, texto_responsable(tipo, nombre, ot, centro, trabajo, operario, aviso, realizado), res)
     return res
 
 
