@@ -1,0 +1,247 @@
+"""
+Avisos de OT al operario y respuestas de cierre, para la app de OT de Claude.
+
+La base de datos de las OT sigue siendo la app «Órdenes de Trabajo SPAR» de
+Claude. El bot solo:
+  1. envía al operario el aviso de la OT asignada (por el número del bot), y
+  2. recoge su respuesta «OT 178 terminada <lo que ha hecho>» y la guarda
+     hasta que la app la recoge y cierra la OT.
+
+La app llama a estas funciones a través del endpoint MCP (/mcp):
+  avisar_operario, respuestas_operarios, marcar_respuesta_procesada.
+"""
+import json
+import os
+import re
+
+import psycopg2
+
+PLANTILLA = 'ot_operario'
+_SIN_TILDES = str.maketrans('áéíóúüñÁÉÍÓÚÜÑ', 'aeiouunAEIOUUN')   # misma longitud
+_PATRON_CIERRE = re.compile(
+    r'^\s*(?:la\s+)?(?:ot|orden(?:\s+de\s+trabajo)?)\s*(?:n[o.º°]*\s*)?(\d{1,5})\b'
+    r'[\s:,.\-]*(?:ya\s+)?(?:esta\s+)?'
+    r'(terminad[ao]|resuelt[ao]|hech[ao]|acabad[ao]|finalizad[ao]|cerrad[ao]|list[ao])\b'
+    r'[\s:,.\-]*(.*)$', re.I | re.S)
+
+
+def _db():
+    return psycopg2.connect(os.environ.get('DATABASE_URL', ''))
+
+
+def limpiar_numero(n):
+    """'whatsapp:+34 616 233 640' / '616233640' -> '34616233640' (None si no vale)."""
+    d = re.sub(r'\D', '', str(n or ''))
+    if d.startswith('00'):
+        d = d[2:]
+    if len(d) == 9:
+        d = '34' + d
+    return d if 10 <= len(d) <= 15 else None
+
+
+def asegurar_tablas():
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ot_avisos_operario (
+                id SERIAL PRIMARY KEY,
+                ot INTEGER NOT NULL,
+                telefono VARCHAR(20) NOT NULL,
+                operario VARCHAR(100),
+                centro TEXT,
+                trabajo TEXT,
+                sid VARCHAR(64),
+                con_plantilla BOOLEAN DEFAULT FALSE,
+                enviado_at TIMESTAMP DEFAULT NOW()
+            )""")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ot_respuestas (
+                id SERIAL PRIMARY KEY,
+                ot INTEGER NOT NULL,
+                telefono VARCHAR(20) NOT NULL,
+                operario VARCHAR(100),
+                texto TEXT,
+                notas TEXT,
+                foto_url TEXT,
+                recibida_at TIMESTAMP DEFAULT NOW(),
+                procesada_at TIMESTAMP,
+                resultado TEXT
+            )""")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ── 1. Aviso al operario ─────────────────────────────────────────────────────
+
+def _plantilla_aprobada():
+    """(sid, estado) de la plantilla del operario; la crea y pide aprobación si falta."""
+    from plantillas import _contenidos, _api, _cuerpo_contenido, _pedir_aprobacion, _estado_whatsapp, PLANTILLAS
+    item = _contenidos().get(PLANTILLA)
+    if not item:
+        nuevo = _api('POST', '/Content', _cuerpo_contenido(PLANTILLA, PLANTILLAS[PLANTILLA]))
+        _pedir_aprobacion(nuevo['sid'], PLANTILLA)
+        print(f'Plantilla WA {PLANTILLA}: creada y enviada a aprobar', flush=True)
+        return nuevo['sid'], 'pending'
+    estado = _estado_whatsapp(item)['estado']
+    if estado in ('sin pedir', 'unsubmitted'):
+        _pedir_aprobacion(item['sid'], PLANTILLA)
+        estado = 'pending'
+    return item['sid'], estado
+
+
+def texto_aviso(nombre, ot, centro, trabajo, prioridad='', aviso='', notas=''):
+    primero = (nombre or '').split(' ')[0] or 'compañero'
+    t = f'Hola {primero}, tienes asignada la *OT {ot}*.\n\nCentro: {centro}\nTrabajo: {trabajo}'
+    if prioridad and prioridad.lower() not in ('sin especificar', ''):
+        t += f'\nPrioridad: {prioridad}'
+    if aviso:
+        t += f'\nAviso: {aviso}'
+    if notas:
+        t += f'\nNotas: {notas}'
+    t += (f'\n\nCuando la termines, responde a este mensaje con:\n*OT {ot} terminada* y lo que has hecho.\n'
+          f'Ejemplo: OT {ot} terminada, cambiado el diferencial del cuadro.')
+    return t
+
+
+def avisar_operario(ot, telefono, operario, centro, trabajo, prioridad='', aviso='', notas=''):
+    """Envía el aviso por el número del bot. Devuelve dict con sid/estado o error."""
+    from twilio.rest import Client
+    tel = limpiar_numero(telefono)
+    if not tel:
+        raise ValueError('teléfono no válido')
+    ot = int(ot)
+    client = Client(os.environ.get('TWILIO_ACCOUNT_SID', ''), os.environ.get('TWILIO_AUTH_TOKEN', ''))
+    origen = os.environ.get('TWILIO_WA_NUMBER', 'whatsapp:+19784402048')
+    primero = (operario or '').split(' ')[0] or 'compañero'
+    res = {'ot': ot, 'telefono': '+' + tel, 'operario': operario}
+    try:
+        sid_pl, estado_pl = _plantilla_aprobada()
+    except Exception as e:
+        sid_pl, estado_pl = None, f'error: {e}'
+    res['plantilla'] = estado_pl
+    con_plantilla = estado_pl == 'approved'
+    if con_plantilla:
+        variables = {'1': primero, '2': str(ot), '3': str(centro)[:200], '4': str(trabajo)[:500], '5': str(ot)}
+        msg = client.messages.create(from_=origen, to=f'whatsapp:+{tel}', content_sid=sid_pl,
+                                     content_variables=json.dumps(variables, ensure_ascii=False))
+    else:
+        # Sin plantilla aprobada solo llega si el operario escribió al bot en las últimas 24 h.
+        msg = client.messages.create(from_=origen, to=f'whatsapp:+{tel}',
+                                     body=texto_aviso(operario, ot, centro, trabajo, prioridad, aviso, notas)[:1600])
+    res.update({'sid': msg.sid, 'status': str(msg.status), 'con_plantilla': con_plantilla})
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""INSERT INTO ot_avisos_operario (ot, telefono, operario, centro, trabajo, sid, con_plantilla)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                    (ot, tel, operario, centro, trabajo, msg.sid, con_plantilla))
+        conn.commit()
+    finally:
+        conn.close()
+    print(f'Aviso OT {ot} -> +{tel}: {msg.status} plantilla={estado_pl}', flush=True)
+    # WhatsApp rechaza el texto libre unos segundos después si la ventana de 24 h está cerrada.
+    try:
+        import time
+        time.sleep(4)
+        e = estado_envio(msg.sid)
+        res['status'] = e['status']
+        if e.get('error_code'):
+            res['error_code'] = e['error_code']
+        if e.get('ventana_cerrada'):
+            res['ventana_cerrada'] = True
+    except Exception as e:
+        print(f'No se pudo comprobar el envío {msg.sid}: {e}', flush=True)
+    return res
+
+
+def estado_envio(sid):
+    from twilio.rest import Client
+    client = Client(os.environ.get('TWILIO_ACCOUNT_SID', ''), os.environ.get('TWILIO_AUTH_TOKEN', ''))
+    m = client.messages(sid).fetch()
+    r = {'sid': sid, 'status': str(m.status), 'error_code': m.error_code}
+    if str(m.error_code) == '63016':
+        r['ventana_cerrada'] = True
+    return r
+
+
+# ── 2. Respuesta del operario por WhatsApp ───────────────────────────────────
+
+def interpretar_cierre(texto):
+    """'OT 178 terminada, cambiado X' -> (178, 'cambiado X'); None si no es un cierre."""
+    t = str(texto or '')
+    m = _PATRON_CIERRE.match(t.translate(_SIN_TILDES))
+    if not m:
+        return None
+    return int(m.group(1)), t[m.start(3):m.end(3)].strip()
+
+
+def registrar_respuesta(numero, texto, media_url='', operarios=None, supervisor_wa=None, enviar_whatsapp=None):
+    """Si el mensaje es un cierre de OT de un operario conocido, lo guarda y devuelve
+    la contestación para el operario. Devuelve None si el mensaje no es para esto."""
+    c = interpretar_cierre(texto)
+    if not c:
+        return None
+    ot, notas = c
+    tel = limpiar_numero(numero)
+    operarios = operarios or {}
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT operario FROM ot_avisos_operario WHERE ot=%s AND telefono=%s ORDER BY id DESC LIMIT 1", (ot, tel))
+        fila = cur.fetchone()
+        nombre = operarios.get(tel) or (fila[0] if fila else None)
+        if not nombre:
+            return None          # número desconocido: que siga el flujo normal del bot
+        cur.execute("""INSERT INTO ot_respuestas (ot, telefono, operario, texto, notas, foto_url)
+                       VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""",
+                    (ot, tel, nombre, str(texto)[:2000], notas[:2000], media_url or None))
+        rid = cur.fetchone()[0]
+        conn.commit()
+    finally:
+        conn.close()
+    print(f'Respuesta OT {ot} de +{tel} ({nombre}): {notas!r} id={rid}', flush=True)
+    if enviar_whatsapp and supervisor_wa and limpiar_numero(supervisor_wa) != tel:
+        try:
+            enviar_whatsapp(supervisor_wa, f'✅ *OT {ot} terminada* por {nombre}\n'
+                                           f'{notas or "(sin detalle del trabajo)"}\n\n'
+                                           'Se cerrará en la app de OT al abrirla.')
+        except Exception as e:
+            print(f'Error avisando al supervisor de la OT {ot}: {e}', flush=True)
+    primero = nombre.split(' ')[0]
+    extra = '' if notas else f'\n\nSi quieres, cuéntame qué has hecho: *OT {ot} terminada, <trabajo realizado>*.'
+    return f'✅ Gracias, {primero}. Queda anotado que la *OT {ot}* está terminada.{extra}'
+
+
+# ── 3. Entrega a la app ──────────────────────────────────────────────────────
+
+def listar_respuestas(pendientes=True, limite=100):
+    conn = _db()
+    try:
+        conn.set_session(readonly=True, autocommit=False)
+        cur = conn.cursor()
+        cur.execute("SELECT id, ot, telefono, operario, texto, notas, foto_url, recibida_at, procesada_at, resultado "
+                    "FROM ot_respuestas " + ("WHERE procesada_at IS NULL " if pendientes else "") +
+                    "ORDER BY id LIMIT %s", (int(limite),))
+        filas = cur.fetchall()
+        conn.rollback()
+    finally:
+        conn.close()
+    return [{'id': r[0], 'ot': r[1], 'telefono': '+' + r[2], 'operario': r[3], 'texto': r[4], 'notas': r[5],
+             'foto_url': r[6], 'recibida_at': str(r[7]) if r[7] else None,
+             'procesada_at': str(r[8]) if r[8] else None, 'resultado': r[9]} for r in filas]
+
+
+def marcar_procesada(rid, resultado='cerrada'):
+    """Marca una respuesta como procesada una sola vez. True si la marcó esta llamada."""
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE ot_respuestas SET procesada_at=NOW(), resultado=%s WHERE id=%s AND procesada_at IS NULL RETURNING id",
+                    (str(resultado or 'cerrada')[:200], int(rid)))
+        ok = cur.fetchone() is not None
+        conn.commit()
+        return ok
+    finally:
+        conn.close()

@@ -1,19 +1,26 @@
 """
 Endpoint MCP (Model Context Protocol, transporte HTTP "streamable", respuestas JSON)
-de SOLO LECTURA para el bot de partes de Instapalma.
+para el bot de partes de Instapalma.
 
-    POST /mcp      JSON-RPC 2.0: initialize, ping, tools/list, tools/call
-    GET  /mcp      405 (no se usa streaming SSE)
+    POST /mcp            JSON-RPC 2.0: initialize, ping, tools/list, tools/call
+    POST /mcp/<token>    lo mismo, con el token en la ruta (para conectores de claude.ai,
+                         que no permiten cabeceras propias)
+    GET  /mcp            405 (no se usa streaming SSE)
 
-Herramientas (devuelven JSON):
+Herramientas de solo lectura (devuelven JSON):
     partes(desde?)     partes de trabajo, como /partes?format=json
     resumenes(mes?)    resúmenes de fin de mes con su detalle diario
     vehiculos()        partes de vehículos
 
-Protección: cabecera  Authorization: Bearer <MCP_TOKEN>  (o  X-Api-Token: <MCP_TOKEN>).
-Queda DESACTIVADO (503) mientras no exista la variable de Railway MCP_TOKEN.
-No escribe nada en la base de datos: todas las consultas son SELECT en una
-transacción de solo lectura.
+Herramientas de avisos de OT (la base de datos de OT es la app de Claude):
+    avisar_operario(...)               envía al operario el aviso de la OT asignada
+    respuestas_operarios(pendientes?)  cierres «OT N terminada» recibidos por WhatsApp
+    marcar_respuesta_procesada(id)     la app la marca al cerrar la OT (una sola vez)
+    estado_aviso(sid)                  estado de entrega de un aviso
+
+Protección: cabecera  Authorization: Bearer <MCP_TOKEN>  (o  X-Api-Token, o el token
+en la ruta /mcp/<MCP_TOKEN>). Queda DESACTIVADO (503) sin la variable MCP_TOKEN.
+Las tres herramientas de datos consultan en una transacción de solo lectura.
 """
 import hmac
 import json
@@ -24,7 +31,7 @@ from datetime import date, datetime
 from flask import Blueprint, Response, request
 
 PROTOCOL_VERSIONS = ('2025-06-18', '2025-03-26', '2024-11-05')
-SERVER_INFO = {'name': 'partes-instapalma', 'title': 'Bot de partes Instapalma (solo lectura)', 'version': '1.0.0'}
+SERVER_INFO = {'name': 'partes-instapalma', 'title': 'Bot de partes Instapalma', 'version': '1.1.0'}
 
 MESES = {'enero': 1, 'febrero': 2, 'marzo': 3, 'abril': 4, 'mayo': 5, 'junio': 6, 'julio': 7, 'agosto': 8,
          'septiembre': 9, 'setiembre': 9, 'octubre': 10, 'noviembre': 11, 'diciembre': 12}
@@ -56,6 +63,63 @@ TOOLS = [
             'additionalProperties': False,
         },
         'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False},
+    },
+    {
+        'name': 'avisar_operario',
+        'title': 'Avisar al operario de una OT',
+        'description': ('Envía por WhatsApp, desde el número del bot, el aviso de una OT asignada al operario, '
+                        'pidiéndole que responda «OT N terminada» al acabar. Usa la plantilla aprobada ot_operario si '
+                        'está aprobada; si no, texto libre (solo llega si el operario escribió al bot en las últimas 24 h; '
+                        'entonces devuelve ventana_cerrada: true).'),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'ot': {'type': 'integer', 'description': 'Número de OT'},
+                'telefono': {'type': 'string', 'description': 'Móvil del operario (9 cifras o con prefijo)'},
+                'operario': {'type': 'string', 'description': 'Nombre del operario'},
+                'centro': {'type': 'string'},
+                'trabajo': {'type': 'string', 'description': 'Descripción de la avería o trabajo'},
+                'prioridad': {'type': 'string'},
+                'aviso': {'type': 'string', 'description': 'Nº de aviso GIM o referencia'},
+                'notas': {'type': 'string'},
+            },
+            'required': ['ot', 'telefono', 'operario', 'centro', 'trabajo'],
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': True},
+    },
+    {
+        'name': 'respuestas_operarios',
+        'title': 'Cierres de OT enviados por los operarios',
+        'description': ('Mensajes «OT N terminada <trabajo realizado>» que los operarios han enviado al bot. '
+                        'Por defecto solo los pendientes de procesar.'),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {'pendientes': {'type': 'boolean', 'description': 'true (por defecto): solo los no procesados'}},
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False},
+    },
+    {
+        'name': 'marcar_respuesta_procesada',
+        'title': 'Marcar un cierre como procesado',
+        'description': ('Marca una respuesta como procesada. Solo la primera llamada la marca (procesada: true); '
+                        'así dos vistas abiertas a la vez no cierran la misma OT dos veces.'),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {'id': {'type': 'integer'}, 'resultado': {'type': 'string', 'description': 'p. ej. "cerrada"'}},
+            'required': ['id'],
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False},
+    },
+    {
+        'name': 'estado_aviso',
+        'title': 'Estado de entrega de un aviso',
+        'description': 'Estado en WhatsApp de un aviso enviado (queued, sent, delivered, read, failed...).',
+        'inputSchema': {'type': 'object', 'properties': {'sid': {'type': 'string'}}, 'required': ['sid'],
+                        'additionalProperties': False},
+        'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': True},
     },
     {
         'name': 'vehiculos',
@@ -218,15 +282,61 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
               'operario': nombre_operario(r[6] or ''), 'fecha': str(r[7])[:10] if r[7] else None} for r in rows]
         return {'vehiculos': v, 'total': len(v)}
 
-    HANDLERS = {'partes': t_partes, 'resumenes': t_resumenes, 'vehiculos': t_vehiculos}
+    def t_avisar(args):
+        import ot_respuestas as R
+        for k in ('ot', 'telefono', 'operario', 'centro', 'trabajo'):
+            if args.get(k) in (None, ''):
+                raise ToolError(f'falta {k}')
+        try:
+            ot = int(args['ot'])
+        except (TypeError, ValueError):
+            raise ToolError('ot debe ser un número')
+        if not R.limpiar_numero(args['telefono']):
+            raise ToolError('teléfono no válido')
+        try:
+            return R.avisar_operario(ot, args['telefono'], str(args['operario']), str(args['centro']),
+                                     str(args['trabajo']), str(args.get('prioridad') or ''),
+                                     str(args.get('aviso') or ''), str(args.get('notas') or ''))
+        except Exception as e:
+            raise ToolError(f'no se pudo enviar el aviso: {e}')
+
+    def t_respuestas(args):
+        import ot_respuestas as R
+        r = R.listar_respuestas(pendientes=args.get('pendientes', True) is not False)
+        return {'respuestas': r, 'total': len(r)}
+
+    def t_marcar(args):
+        import ot_respuestas as R
+        try:
+            rid = int(args.get('id'))
+        except (TypeError, ValueError):
+            raise ToolError('id debe ser un número')
+        return {'id': rid, 'procesada': R.marcar_procesada(rid, args.get('resultado') or 'cerrada')}
+
+    def t_estado(args):
+        import ot_respuestas as R
+        sid = str(args.get('sid') or '')
+        if not re.fullmatch(r'(SM|MM)[0-9a-fA-F]{32}', sid):
+            raise ToolError('sid no válido')
+        try:
+            return R.estado_envio(sid)
+        except Exception as e:
+            raise ToolError(f'no se pudo consultar: {e}')
+
+    HANDLERS = {'partes': t_partes, 'resumenes': t_resumenes, 'vehiculos': t_vehiculos,
+                'avisar_operario': t_avisar, 'respuestas_operarios': t_respuestas,
+                'marcar_respuesta_procesada': t_marcar, 'estado_aviso': t_estado}
 
     # ---- protocolo ----
-    def autorizado():
+    def autorizado(token_ruta=None):
         token = os.environ.get('MCP_TOKEN', '')
         if not token:
             return {'error': 'MCP desactivado: falta MCP_TOKEN'}, 503
         auth = request.headers.get('Authorization', '')
-        recibido = auth[7:].strip() if auth.lower().startswith('bearer ') else request.headers.get('X-Api-Token', '')
+        if token_ruta is not None:
+            recibido = token_ruta
+        else:
+            recibido = auth[7:].strip() if auth.lower().startswith('bearer ') else request.headers.get('X-Api-Token', '')
         if not recibido or not hmac.compare_digest(recibido.encode(), token.encode()):
             return {'error': 'no autorizado'}, 401
         return None
@@ -248,7 +358,7 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
             return ok(mid, {'protocolVersion': pv if pv in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                             'capabilities': {'tools': {'listChanged': False}},
                             'serverInfo': SERVER_INFO,
-                            'instructions': 'Datos de solo lectura del bot de partes de Instapalma.'})
+                            'instructions': 'Datos del bot de partes de Instapalma y avisos de OT a operarios por WhatsApp.'})
         if method == 'ping':
             return ok(mid, {})
         if method == 'tools/list':
@@ -271,8 +381,9 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
         return err(mid, -32601, f'método no soportado: {method}')
 
     @bp.route('/mcp', methods=['POST'])
-    def mcp_post():
-        rechazo = autorizado()
+    @bp.route('/mcp/<token_ruta>', methods=['POST'])
+    def mcp_post(token_ruta=None):
+        rechazo = autorizado(token_ruta)
         if rechazo:
             return rechazo
         try:
@@ -289,8 +400,9 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
         return Response(json.dumps(resp, ensure_ascii=False, default=str), mimetype='application/json')
 
     @bp.route('/mcp', methods=['GET', 'DELETE'])
-    def mcp_otros():
-        rechazo = autorizado()
+    @bp.route('/mcp/<token_ruta>', methods=['GET', 'DELETE'])
+    def mcp_otros(token_ruta=None):
+        rechazo = autorizado(token_ruta)
         if rechazo:
             return rechazo
         return Response('', status=405, headers={'Allow': 'POST'})
