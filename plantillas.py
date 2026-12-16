@@ -64,6 +64,14 @@ PLANTILLAS = {
         'ejemplo': {'1': '172', '2': 'SPAR Mederos', '3': '25/11/2026',
                     '4': 'Sustitución del diferencial del cuadro general'},
     },
+    'ot_operario': {
+        # Aviso de OT asignada al operario; le pide que conteste al terminar.
+        'body': ('Hola {{1}}, tienes asignada la OT {{2}} en {{3}}: {{4}}. '
+                 'Cuando la termines, responde a este mensaje con: OT {{5}} terminada '
+                 'y lo que has hecho.'),
+        'ejemplo': {'1': 'Toño', '2': '172', '3': 'SPAR Mederos',
+                    '4': 'Revisión del cuadro eléctrico', '5': '172'},
+    },
     'documento_mantenimiento': {
         'body': 'Le enviamos el {{1}} de {{2}} con fecha {{3}}. Tiene el documento adjunto.',
         'media': True,

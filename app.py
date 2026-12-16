@@ -2717,6 +2717,18 @@ def webhook():
         msg.body(OT_MENU)
         return str(resp) if not use_meta else ('OK', 200)
 
+    # Cierre de OT por el operario («OT 178 terminada ...»): se guarda para la app de OT de Claude.
+    try:
+        import ot_respuestas as _ot_resp
+        _resp_cierre = _ot_resp.registrar_respuesta(numero, incoming_msg, media_url, OPERARIOS,
+                                                    SUPERVISOR_WA, enviar_whatsapp)
+    except Exception as _e_cierre:
+        print(f'Error registrando cierre de OT: {_e_cierre}', flush=True)
+        _resp_cierre = None
+    if _resp_cierre:
+        msg.body(_resp_cierre)
+        return str(resp) if not use_meta else ('OK', 200)
+
     # Gestión de OTs TBSA desde el bot.
     if gestionar_ot_whatsapp(numero, incoming_msg, msg):
         return str(resp) if not use_meta else ('OK', 200)
@@ -8618,3 +8630,10 @@ app.register_blueprint(plantillas_bp)
 # ── Endpoint MCP de solo lectura: partes, resúmenes y vehículos (MCP_TOKEN) ──
 from mcp_server import crear_mcp_bp
 app.register_blueprint(crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario))
+
+# ── Avisos de OT al operario y sus respuestas de cierre (app de OT de Claude) ──
+try:
+    import ot_respuestas as _ot_respuestas
+    _ot_respuestas.asegurar_tablas()
+except Exception as _e_ot_resp:
+    print(f'Error creando tablas de avisos de OT: {_e_ot_resp}', flush=True)
