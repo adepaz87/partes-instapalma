@@ -76,6 +76,21 @@ def init_db():
             )
         """)
         cur.execute("""
+            CREATE TABLE IF NOT EXISTS pedidos_bot (
+                id SERIAL PRIMARY KEY,
+                tipo VARCHAR(20) NOT NULL,
+                obra TEXT NOT NULL,
+                detalle TEXT NOT NULL,
+                creado_por_numero VARCHAR(50),
+                creado_por_nombre VARCHAR(100),
+                estado VARCHAR(30) NOT NULL DEFAULT 'pendiente_validacion',
+                validado_por VARCHAR(100),
+                validado_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT NOW(),
+                updated_at TIMESTAMP DEFAULT NOW()
+            )
+        """)
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS conversaciones_db (
                 numero VARCHAR(50) PRIMARY KEY,
                 paso VARCHAR(50),
@@ -560,12 +575,13 @@ MENU_PRINCIPAL = (
     "👋 *Hola! Soy el bot de Instapalma*\n\n"
     "¿Qué quieres hacer?\n\n"
     "1️⃣ Partes de trabajo\n"
-    "2️⃣ Gestión de Almacén\n"
+    "2️⃣ Gestión de Pedidos\n"
     "3️⃣ Herramienta\n"
     "4️⃣ Vacaciones\n"
     "5️⃣ Resumen fin de mes\n"
     "6️⃣ Vehículos\n"
-    "7️⃣ Mantenimiento\n\n"
+    "7️⃣ Mantenimiento\n"
+    "8️⃣ Gestión de Almacén\n\n"
     "_Escribe el número o la palabra clave directamente_"
 )
 
@@ -588,6 +604,117 @@ MENU_ALMACEN = (
 
 def normalizar(texto):
     return texto.strip().lower()
+
+
+def gestionar_pedidos(numero, texto, msg):
+    """Flujo conversacional de pedidos e incidencias, con validación de Alberto."""
+    import re
+    limpio = normalizar(str(texto or '')).strip()
+    numero_limpio = str(numero or '').replace('whatsapp:', '').replace('+', '').strip()
+    es_alberto = numero_limpio == '34690875940'
+
+    # Validación/cursado por Alberto: una única transición idempotente.
+    m = re.match(r'^(?:validar pedido|pedido cursado|cursar pedido)\s*#?\s*(\d+)\s*$', limpio)
+    if es_alberto and m:
+        pedido_id = int(m.group(1))
+        conn = get_db(); cur = conn.cursor()
+        cur.execute("""UPDATE pedidos_bot SET estado='cursado', validado_por='Alberto',
+                      validado_at=NOW(), updated_at=NOW()
+                      WHERE id=%s AND tipo='pedido' AND estado='pendiente_validacion'
+                      RETURNING obra, detalle""", (pedido_id,))
+        row = cur.fetchone()
+        if row:
+            conn.commit(); cur.close(); conn.close()
+            aviso = f"✅ Pedido #{pedido_id} validado y marcado como CURSADO\n🏗️ Obra: {row[0]}\n📦 Material: {row[1]}"
+            enviar_whatsapp(SUPERVISOR_WA, aviso)
+            msg.body(aviso)
+        else:
+            cur.execute("SELECT tipo, estado FROM pedidos_bot WHERE id=%s", (pedido_id,))
+            existe = cur.fetchone(); cur.close(); conn.close()
+            if not existe:
+                msg.body(f"No encuentro el pedido #{pedido_id}.")
+            elif existe[0] != 'pedido':
+                msg.body(f"#{pedido_id} es una incidencia, no un pedido para validar.")
+            else:
+                msg.body(f"El pedido #{pedido_id} ya no está pendiente de validación (estado: {existe[1]}).")
+        return True
+
+    estado = get_estado(numero) or {}
+    paso = str(estado.get('paso', ''))
+    datos = estado.get('datos') or {}
+
+    if paso.startswith('pedido_') and limpio in ('cancelar', 'cancel', 'salir'):
+        borrar_estado(numero); msg.body('✅ Gestión de pedido cancelada.'); return True
+
+    if paso == 'pedido_menu':
+        if limpio in ('1', 'realizar pedido', 'pedido'):
+            set_dato(numero, 'pedido_tipo', 'pedido')
+            set_paso(numero, 'pedido_obra')
+            msg.body('📦 *Realizar pedido*\n\n¿Para qué *obra* es?')
+        elif limpio in ('2', 'incidencia', 'incidencia pedido'):
+            set_dato(numero, 'pedido_tipo', 'incidencia')
+            set_paso(numero, 'pedido_obra')
+            msg.body('⚠️ *Incidencia de pedido*\n\n¿A qué *obra* corresponde?')
+        elif limpio in ('0', 'menu', 'volver', 'atrás', 'atras'):
+            borrar_estado(numero); set_paso(numero, 'menu_principal'); msg.body(MENU_PRINCIPAL)
+        else:
+            msg.body('Elige una opción:\n1️⃣ Realizar pedido\n2️⃣ Incidencia de pedido\n0️⃣ Volver')
+        return True
+
+    if paso == 'pedido_obra':
+        if not str(texto or '').strip():
+            msg.body('Indica el nombre o referencia de la obra.'); return True
+        set_dato(numero, 'pedido_obra', str(texto).strip())
+        tipo = datos.get('pedido_tipo', 'pedido')
+        set_paso(numero, 'pedido_detalle')
+        msg.body('¿Qué *material* necesitas? Puedes escribir varios materiales y cantidades.' if tipo == 'pedido' else 'Describe la *incidencia del pedido*.')
+        return True
+
+    if paso == 'pedido_detalle':
+        if not str(texto or '').strip():
+            msg.body('Escribe el material o describe la incidencia.'); return True
+        set_dato(numero, 'pedido_detalle', str(texto).strip())
+        set_paso(numero, 'pedido_confirmar')
+        tipo = datos.get('pedido_tipo', 'pedido')
+        obra = datos.get('pedido_obra', '—')
+        etiqueta = 'Material' if tipo == 'pedido' else 'Incidencia'
+        msg.body(f"📋 *Revisa los datos*\n\n🏗️ *Obra:* {obra}\n📝 *{etiqueta}:* {str(texto).strip()}\n\nResponde *OK* para registrar o *Cancelar* para salir.")
+        return True
+
+    if paso == 'pedido_confirmar':
+        if limpio not in ('ok', 'sí', 'si', 'confirmar', 'confirmado', 'correcto', 'vale'):
+            msg.body('Para registrar, responde *OK*. Si quieres abandonar, escribe *Cancelar*.'); return True
+        # Volver a leer el estado por si el mensaje vino tras una actualización del registro.
+        datos = (get_estado(numero) or {}).get('datos') or {}
+        tipo = datos.get('pedido_tipo', 'pedido')
+        obra = str(datos.get('pedido_obra') or '').strip()
+        detalle = str(datos.get('pedido_detalle') or '').strip()
+        if not obra or not detalle:
+            borrar_estado(numero); msg.body('No pude recuperar todos los datos; inicia de nuevo escribiendo *pedido*.'); return True
+        nombre = OPERARIOS.get(numero_limpio, 'Alberto' if es_alberto else 'Operario')
+        estado_nuevo = 'pendiente_validacion' if tipo == 'pedido' else 'incidencia_registrada'
+        conn = get_db(); cur = conn.cursor()
+        cur.execute("""INSERT INTO pedidos_bot (tipo, obra, detalle, creado_por_numero,
+                      creado_por_nombre, estado) VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""",
+                    (tipo, obra, detalle, numero_limpio, nombre, estado_nuevo))
+        pedido_id = cur.fetchone()[0]; conn.commit(); cur.close(); conn.close()
+        borrar_estado(numero)
+        if tipo == 'pedido':
+            aviso = f"📦 *Nuevo pedido #{pedido_id} — pendiente de validación*\n🏗️ Obra: {obra}\n📦 Material: {detalle}\n👷 Solicitante: {nombre}\n\nPara validarlo y marcarlo cursado, responde: *Validar pedido {pedido_id}*"
+            msg.body(f"✅ Pedido #{pedido_id} registrado y enviado a Alberto para validar.")
+        else:
+            aviso = f"⚠️ *Nueva incidencia de pedido #{pedido_id}*\n🏗️ Obra: {obra}\n📝 Incidencia: {detalle}\n👷 Comunica: {nombre}"
+            msg.body(f"✅ Incidencia #{pedido_id} registrada y notificada a Alberto.")
+        enviar_whatsapp(SUPERVISOR_WA, aviso)
+        return True
+
+    # Entrada directa, desde menú o por palabra clave.
+    if limpio in ('pedido', 'pedidos', 'gestión de pedidos', 'gestion de pedidos'):
+        set_paso(numero, 'pedido_menu')
+        msg.body('📦 *Gestión de Pedidos*\n\n1️⃣ Realizar pedido\n2️⃣ Incidencia de pedido\n0️⃣ Volver al menú principal')
+        return True
+    return False
+
 
 COMPROBACIONES_CIERRE_PARTE = [
     {
@@ -2703,6 +2830,10 @@ def webhook():
                 msg.body(f"No encontré una solicitud pendiente #{_vac_id_apr}. Verifica el número.")
             return str(resp) if not use_meta else ('OK', 200)
 
+    # Gestión de pedidos e incidencias; atiende comandos de validación de Alberto y estados activos.
+    if gestionar_pedidos(numero, incoming_msg, msg):
+        return str(resp) if not use_meta else ('OK', 200)
+
     # Submenú de consultas de OTs abierto escribiendo OT/OTS.
     if estado and estado.get('paso') == 'ot_consulta_menu':
         _op_ot = ''.join(c for c in incoming_msg if c.isdigit())
@@ -3318,6 +3449,9 @@ def webhook():
             iniciar_parte(numero)
             msg.body("👷 *Bot de Partes de Trabajo — Instapalma*\n\nVamos a crear tu parte paso a paso.\n\n1️⃣ ¿Cuál es la *fecha* del parte?\n\n_Escribe en formato DD/MM/YYYY o escribe *hoy* para usar la fecha de hoy ({})_".format(datetime.now().strftime('%d/%m/%Y')))
         elif op == '2':
+            set_paso(numero, 'pedido_menu')
+            msg.body('📦 *Gestión de Pedidos*\n\n1️⃣ Realizar pedido\n2️⃣ Incidencia de pedido\n0️⃣ Volver al menú principal')
+        elif op == '8' or normalizar(op) in ('almacen', 'almacén', 'gestión de almacén', 'gestion de almacen'):
             set_paso(numero, 'almacen_menu')
             msg.body(MENU_ALMACEN)
         elif op == '3':
