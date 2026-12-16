@@ -5851,6 +5851,45 @@ pre,code{font-family:monospace;background:#eef3f7;border-radius:7px}pre{padding:
 <div class='box'><b>Antes de confirmar:</b> revisa siempre la obra, las cantidades, las horas y la fecha. Si todo está correcto, responde <b>SÍ</b>.</div>
 </main></body></html>"""
 
+@app.route('/pedidos', methods=['GET'])
+def pedidos_dashboard():
+    # Renderiza la tabla principal de pedidos e incidencias.
+    from html import escape
+    try:
+        conn = get_db(); cur = conn.cursor()
+        cur.execute("SELECT id, tipo, obra, detalle, creado_por_nombre, estado, created_at, validado_por, validado_at FROM pedidos_bot ORDER BY created_at DESC LIMIT 500")
+        rows = cur.fetchall()
+        cur.close(); conn.close()
+    except Exception as e:
+        return f"<h1>Error al consultar pedidos</h1><p>{escape(str(e))}</p>", 500
+
+    pedidos = [r for r in rows if r[1] == 'pedido']
+    pendientes = sum(1 for r in pedidos if r[5] == 'pendiente_validacion')
+    cursados = sum(1 for r in pedidos if r[5] == 'cursado')
+    incidencias = sum(1 for r in rows if r[1] == 'incidencia')
+    filas = ''
+    for r in rows:
+        pid, tipo, obra, detalle, creador, estado, fecha, validador, validado_at = r
+        if tipo == 'incidencia':
+            badge = '<span style="background:#fff3e0;color:#a84300;padding:4px 9px;border-radius:12px;font-weight:700">⚠️ Incidencia</span>'
+        elif estado == 'cursado':
+            badge = '<span style="background:#e8f5e9;color:#23702a;padding:4px 9px;border-radius:12px;font-weight:700">✅ Cursado</span>'
+        else:
+            badge = '<span style="background:#fff3e0;color:#a84300;padding:4px 9px;border-radius:12px;font-weight:700">🕐 Pendiente de validar</span>'
+        fecha_txt = fecha.strftime('%d/%m/%Y %H:%M') if fecha else '—'
+        val_txt = (f"Validado por {escape(str(validador or 'Alberto'))}" + (f" el {validado_at.strftime('%d/%m/%Y %H:%M')}" if validado_at else '')) if estado == 'cursado' else '—'
+        detalle_txt = escape(str(detalle or '')).replace('\n','<br>')
+        filas += (f'<tr><td><b>#{pid}</b></td><td>{"Pedido" if tipo == "pedido" else "Incidencia"}</td>'
+                  f'<td>{escape(str(obra or "—"))}</td><td style="white-space:pre-line">{detalle_txt}</td>'
+                  f'<td>{escape(str(creador or "—"))}</td><td>{badge}</td>'
+                  f'<td>{fecha_txt}</td><td>{val_txt}</td></tr>')
+    if not filas:
+        filas = '<tr><td colspan="8" style="text-align:center;padding:40px;color:#777">Todavía no hay pedidos ni incidencias registrados.</td></tr>'
+    return f'''<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pedidos — Instapalma</title>
+<style>body{{margin:0;font:14px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f0f2f5;color:#333}}header{{background:#1a3a5c;color:white;padding:20px 28px}}header h1{{margin:0 0 5px;font-size:22px}}header a{{color:white}}.wrap{{padding:20px 28px;overflow-x:auto}}.stats{{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:18px}}.stat{{background:white;border-radius:10px;padding:14px 20px;box-shadow:0 1px 4px #0001;min-width:120px}}.stat b{{display:block;font-size:26px;color:#1a3a5c}}.stat span{{font-size:12px;color:#777}}table{{width:100%;border-collapse:collapse;background:white;border-radius:10px;overflow:hidden;box-shadow:0 1px 4px #0001}}th{{background:#1a3a5c;color:white;text-align:left;padding:11px 9px;font-size:11px;text-transform:uppercase}}td{{padding:10px 9px;border-bottom:1px solid #eee;vertical-align:top}}tr:last-child td{{border:0}}.back{{display:inline-block;margin:16px 28px;color:#1a3a5c;text-decoration:none;font-weight:600}}@media(max-width:700px){{.wrap{{padding:14px}}header{{padding:16px}}}}</style></head><body>
+<header><h1>📦 Gestión de Pedidos</h1><div>Pedidos, validaciones, pedidos cursados e incidencias</div></header><a class="back" href="/">← Volver al dashboard</a><main class="wrap"><div class="stats"><div class="stat"><b>{len(pedidos)}</b><span>Pedidos totales</span></div><div class="stat"><b>{pendientes}</b><span>Pendientes de validar</span></div><div class="stat"><b>{cursados}</b><span>Cursados</span></div><div class="stat"><b>{incidencias}</b><span>Incidencias</span></div></div>
+<table><thead><tr><th>N.º</th><th>Tipo</th><th>Obra</th><th>Material / incidencia</th><th>Solicitante</th><th>Estado</th><th>Fecha</th><th>Validación</th></tr></thead><tbody>{filas}</tbody></table></main></body></html>'''
+
 @app.route('/')
 def dashboard():
     try:
@@ -5952,6 +5991,7 @@ def dashboard():
   <div><h1>⚡ Instapalma — Dashboard</h1><p>Panel de control general</p></div>
   <nav class="nav">
     <a href="/partes">📋 Partes</a>
+    <a href="/pedidos">📦 Pedidos</a>
     <a href="/almacen">📦 Almacén</a>
     <a href="/herramienta">🔧 Herramienta</a>
     <a href="/vacaciones">🏖️ Vacaciones</a>
