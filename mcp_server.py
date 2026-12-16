@@ -14,6 +14,8 @@ Herramientas de solo lectura (devuelven JSON):
 
 Herramientas de avisos de OT (la base de datos de OT es la app de Claude):
     avisar_operario(...)               envía al operario el aviso de la OT asignada
+    avisar_responsable(...)            avisa a Fernando / José Gabriel (asignada o cerrada); el bot
+                                       le avisa solo al momento cuando el operario termina
     respuestas_operarios(pendientes?)  cierres «OT N terminada» recibidos por WhatsApp
     marcar_respuesta_procesada(id)     la app la marca al cerrar la OT (una sola vez)
     estado_aviso(sid)                  estado de entrega de un aviso
@@ -84,6 +86,32 @@ TOOLS = [
                 'notas': {'type': 'string'},
             },
             'required': ['ot', 'telefono', 'operario', 'centro', 'trabajo'],
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': True},
+    },
+    {
+        'name': 'avisar_responsable',
+        'title': 'Avisar al responsable del cliente',
+        'description': ('Envía por WhatsApp, desde el número del bot, el aviso de OT asignada o cerrada al responsable de '
+                        'mantenimiento del cliente (Fernando en TBSA, José Gabriel en Áridos). Con tipo "asignada" el bot '
+                        'recuerda al responsable y, cuando el operario conteste «OT N terminada», le avisa él solo al momento '
+                        '(la respuesta lo indica con responsable_avisado: true). Plantillas ot_asignada / ot_cerrada; sin '
+                        'plantilla aprobada solo llega con la ventana de 24 h abierta (si no, ventana_cerrada: true).'),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'ot': {'type': 'integer'},
+                'tipo': {'type': 'string', 'enum': ['asignada', 'cerrada']},
+                'telefono': {'type': 'string'},
+                'nombre': {'type': 'string', 'description': 'Nombre del responsable'},
+                'centro': {'type': 'string'},
+                'trabajo': {'type': 'string', 'description': 'Avería o trabajo'},
+                'operario': {'type': 'string'},
+                'aviso': {'type': 'string', 'description': 'Nº de aviso GIM o referencia'},
+                'realizado': {'type': 'string', 'description': 'Trabajo realizado (tipo cerrada)'},
+            },
+            'required': ['ot', 'tipo', 'telefono', 'nombre', 'centro', 'trabajo'],
             'additionalProperties': False,
         },
         'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': True},
@@ -300,6 +328,26 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
         except Exception as e:
             raise ToolError(f'no se pudo enviar el aviso: {e}')
 
+    def t_responsable(args):
+        import ot_respuestas as R
+        for k in ('ot', 'tipo', 'telefono', 'nombre', 'centro', 'trabajo'):
+            if args.get(k) in (None, ''):
+                raise ToolError(f'falta {k}')
+        if args['tipo'] not in ('asignada', 'cerrada'):
+            raise ToolError('tipo debe ser asignada o cerrada')
+        try:
+            ot = int(args['ot'])
+        except (TypeError, ValueError):
+            raise ToolError('ot debe ser un número')
+        if not R.limpiar_numero(args['telefono']):
+            raise ToolError('teléfono no válido')
+        try:
+            return R.avisar_responsable(ot, args['tipo'], args['telefono'], str(args['nombre']), str(args['centro']),
+                                        str(args['trabajo']), str(args.get('operario') or ''),
+                                        str(args.get('aviso') or ''), str(args.get('realizado') or ''))
+        except Exception as e:
+            raise ToolError(f'no se pudo enviar el aviso: {e}')
+
     def t_respuestas(args):
         import ot_respuestas as R
         r = R.listar_respuestas(pendientes=args.get('pendientes', True) is not False)
@@ -324,7 +372,8 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
             raise ToolError(f'no se pudo consultar: {e}')
 
     HANDLERS = {'partes': t_partes, 'resumenes': t_resumenes, 'vehiculos': t_vehiculos,
-                'avisar_operario': t_avisar, 'respuestas_operarios': t_respuestas,
+                'avisar_operario': t_avisar, 'avisar_responsable': t_responsable,
+                'respuestas_operarios': t_respuestas,
                 'marcar_respuesta_procesada': t_marcar, 'estado_aviso': t_estado}
 
     # ---- protocolo ----

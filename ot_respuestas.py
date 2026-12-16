@@ -68,6 +68,22 @@ def asegurar_tablas():
                 procesada_at TIMESTAMP,
                 resultado TEXT
             )""")
+        cur.execute("ALTER TABLE ot_respuestas ADD COLUMN IF NOT EXISTS responsable_avisado TEXT")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ot_responsables (
+                id SERIAL PRIMARY KEY,
+                ot INTEGER NOT NULL,
+                telefono VARCHAR(20) NOT NULL,
+                nombre VARCHAR(100),
+                centro TEXT,
+                trabajo TEXT,
+                operario VARCHAR(100),
+                aviso VARCHAR(50),
+                tipo VARCHAR(20),
+                sid VARCHAR(64),
+                estado TEXT,
+                enviado_at TIMESTAMP DEFAULT NOW()
+            )""")
         conn.commit()
     finally:
         conn.close()
@@ -75,20 +91,57 @@ def asegurar_tablas():
 
 # ── 1. Aviso al operario ─────────────────────────────────────────────────────
 
-def _plantilla_aprobada():
-    """(sid, estado) de la plantilla del operario; la crea y pide aprobación si falta."""
+def _plantilla_aprobada(nombre=PLANTILLA):
+    """(sid, estado) de una plantilla de plantillas.PLANTILLAS; la crea y pide aprobación si falta."""
     from plantillas import _contenidos, _api, _cuerpo_contenido, _pedir_aprobacion, _estado_whatsapp, PLANTILLAS
-    item = _contenidos().get(PLANTILLA)
+    item = _contenidos().get(nombre)
     if not item:
-        nuevo = _api('POST', '/Content', _cuerpo_contenido(PLANTILLA, PLANTILLAS[PLANTILLA]))
-        _pedir_aprobacion(nuevo['sid'], PLANTILLA)
-        print(f'Plantilla WA {PLANTILLA}: creada y enviada a aprobar', flush=True)
+        nuevo = _api('POST', '/Content', _cuerpo_contenido(nombre, PLANTILLAS[nombre]))
+        _pedir_aprobacion(nuevo['sid'], nombre)
+        print(f'Plantilla WA {nombre}: creada y enviada a aprobar', flush=True)
         return nuevo['sid'], 'pending'
     estado = _estado_whatsapp(item)['estado']
     if estado in ('sin pedir', 'unsubmitted'):
-        _pedir_aprobacion(item['sid'], PLANTILLA)
+        _pedir_aprobacion(item['sid'], nombre)
         estado = 'pending'
     return item['sid'], estado
+
+
+def _client():
+    from twilio.rest import Client
+    return Client(os.environ.get('TWILIO_ACCOUNT_SID', ''), os.environ.get('TWILIO_AUTH_TOKEN', ''))
+
+
+def _enviar(tel, plantilla, variables, texto_libre, comprobar=True):
+    """Envía con la plantilla si está aprobada; si no, texto libre (solo llega con la ventana de 24 h abierta).
+    Devuelve dict con sid, status, plantilla, con_plantilla y, si WhatsApp lo rechaza, ventana_cerrada."""
+    origen = os.environ.get('TWILIO_WA_NUMBER', 'whatsapp:+19784402048')
+    try:
+        sid_pl, estado_pl = _plantilla_aprobada(plantilla)
+    except Exception as e:
+        sid_pl, estado_pl = None, f'error: {e}'
+    con_plantilla = estado_pl == 'approved'
+    client = _client()
+    if con_plantilla:
+        msg = client.messages.create(from_=origen, to=f'whatsapp:+{tel}', content_sid=sid_pl,
+                                     content_variables=json.dumps({k: str(v)[:500] for k, v in variables.items()},
+                                                                  ensure_ascii=False))
+    else:
+        msg = client.messages.create(from_=origen, to=f'whatsapp:+{tel}', body=texto_libre[:1600])
+    res = {'sid': msg.sid, 'status': str(msg.status), 'plantilla': estado_pl, 'con_plantilla': con_plantilla}
+    if comprobar:
+        try:
+            import time
+            time.sleep(4)
+            e = estado_envio(msg.sid)
+            res['status'] = e['status']
+            if e.get('error_code'):
+                res['error_code'] = e['error_code']
+            if e.get('ventana_cerrada'):
+                res['ventana_cerrada'] = True
+        except Exception as e:
+            print(f'No se pudo comprobar el envío {msg.sid}: {e}', flush=True)
+    return res
 
 
 def texto_aviso(nombre, ot, centro, trabajo, prioridad='', aviso='', notas=''):
@@ -166,6 +219,85 @@ def estado_envio(sid):
     return r
 
 
+# ── 1b. Aviso al responsable del cliente (Fernando / José Gabriel) ────────────
+
+def texto_responsable(tipo, nombre, ot, centro, trabajo, operario='', aviso='', realizado=''):
+    primero = (nombre or '').split(' ')[0] or ''
+    ref = f'\nAviso GIM: {aviso}' if aviso else ''
+    if tipo == 'cerrada':
+        return (f'Buenas, {primero}. La OT {ot} de {centro} queda resuelta'
+                f'{" (" + operario + ")" if operario else ""}.\n'
+                f'Trabajo realizado: {realizado or "sin detalle"}{ref}\n'
+                'Os informamos también por correo. Saludos, Instapalma.')
+    return (f'Buenas, {primero}. OT {ot} de {centro} asignada a {operario or "Instapalma"}.\n'
+            f'Trabajo: {trabajo}{ref}\nOs informamos también por correo. Saludos, Instapalma.')
+
+
+def avisar_responsable(ot, tipo, telefono, nombre, centro, trabajo, operario='', aviso='', realizado='', fecha='',
+                       comprobar=True):
+    """tipo 'asignada' u 'cerrada'. Plantillas ot_asignada / ot_cerrada. Guarda el responsable de la OT
+    para avisarle solo cuando el operario la dé por terminada."""
+    tel = limpiar_numero(telefono)
+    if not tel:
+        raise ValueError('teléfono no válido')
+    if tipo not in ('asignada', 'cerrada'):
+        raise ValueError('tipo debe ser asignada o cerrada')
+    ot = int(ot)
+    if tipo == 'asignada':
+        variables = {'1': ot, '2': centro, '3': trabajo, '4': operario or 'Instapalma'}
+    else:
+        if not fecha:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            fecha = datetime.now(ZoneInfo('Atlantic/Canary')).strftime('%d/%m/%Y')
+        variables = {'1': ot, '2': centro, '3': fecha, '4': realizado or 'sin detalle'}
+    res = _enviar(tel, 'ot_' + tipo, variables,
+                  texto_responsable(tipo, nombre, ot, centro, trabajo, operario, aviso, realizado), comprobar)
+    res.update({'ot': ot, 'tipo': tipo, 'telefono': '+' + tel, 'nombre': nombre})
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""INSERT INTO ot_responsables (ot, telefono, nombre, centro, trabajo, operario, aviso, tipo, sid, estado)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (ot, tel, nombre, centro, trabajo, operario, aviso, tipo, res['sid'],
+                     'ventana_cerrada' if res.get('ventana_cerrada') else res['status']))
+        conn.commit()
+    finally:
+        conn.close()
+    print(f'Aviso responsable OT {ot} ({tipo}) -> +{tel}: {res["status"]} plantilla={res["plantilla"]}', flush=True)
+    return res
+
+
+def _avisar_cierre_al_responsable(rid, ot, operario, notas):
+    """En segundo plano: avisa al responsable guardado de la OT y anota el resultado en la respuesta."""
+    resultado = 'sin responsable'
+    try:
+        conn = _db()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT telefono, nombre, centro, trabajo, aviso FROM ot_responsables "
+                        "WHERE ot=%s ORDER BY id DESC LIMIT 1", (ot,))
+            r = cur.fetchone()
+        finally:
+            conn.close()
+        if r:
+            res = avisar_responsable(ot, 'cerrada', r[0], r[1], r[2], r[3], operario, r[4] or '', notas)
+            if res.get('ventana_cerrada') or res.get('status') in ('failed', 'undelivered'):
+                resultado = 'error: ' + ('ventana cerrada' if res.get('ventana_cerrada') else res.get('status'))
+            else:
+                resultado = 'ok'
+    except Exception as e:
+        resultado = f'error: {e}'[:200]
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE ot_respuestas SET responsable_avisado=%s WHERE id=%s", (resultado, rid))
+        conn.commit()
+    finally:
+        conn.close()
+    print(f'Cierre OT {ot}: aviso al responsable -> {resultado}', flush=True)
+
+
 # ── 2. Respuesta del operario por WhatsApp ───────────────────────────────────
 
 def interpretar_cierre(texto):
@@ -194,14 +326,16 @@ def registrar_respuesta(numero, texto, media_url='', operarios=None, supervisor_
         nombre = operarios.get(tel) or (fila[0] if fila else None)
         if not nombre:
             return None          # número desconocido: que siga el flujo normal del bot
-        cur.execute("""INSERT INTO ot_respuestas (ot, telefono, operario, texto, notas, foto_url)
-                       VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""",
+        cur.execute("""INSERT INTO ot_respuestas (ot, telefono, operario, texto, notas, foto_url, responsable_avisado)
+                       VALUES (%s,%s,%s,%s,%s,%s,'enviando') RETURNING id""",
                     (ot, tel, nombre, str(texto)[:2000], notas[:2000], media_url or None))
         rid = cur.fetchone()[0]
         conn.commit()
     finally:
         conn.close()
     print(f'Respuesta OT {ot} de +{tel} ({nombre}): {notas!r} id={rid}', flush=True)
+    import threading
+    threading.Thread(target=_avisar_cierre_al_responsable, args=(rid, ot, nombre, notas), daemon=True).start()
     if enviar_whatsapp and supervisor_wa and limpiar_numero(supervisor_wa) != tel:
         try:
             enviar_whatsapp(supervisor_wa, f'✅ *OT {ot} terminada* por {nombre}\n'
@@ -221,8 +355,12 @@ def listar_respuestas(pendientes=True, limite=100):
     try:
         conn.set_session(readonly=True, autocommit=False)
         cur = conn.cursor()
-        cur.execute("SELECT id, ot, telefono, operario, texto, notas, foto_url, recibida_at, procesada_at, resultado "
-                    "FROM ot_respuestas " + ("WHERE procesada_at IS NULL " if pendientes else "") +
+        # Mientras el bot está avisando al responsable (un minuto como mucho) no se entrega a la app,
+        # para que la app no le mande el mismo aviso por otro lado.
+        cur.execute("SELECT id, ot, telefono, operario, texto, notas, foto_url, recibida_at, procesada_at, resultado, "
+                    "responsable_avisado FROM ot_respuestas " +
+                    ("WHERE procesada_at IS NULL AND NOT (COALESCE(responsable_avisado,'')='enviando' "
+                     "AND recibida_at > NOW() - INTERVAL '60 seconds') " if pendientes else "") +
                     "ORDER BY id LIMIT %s", (int(limite),))
         filas = cur.fetchall()
         conn.rollback()
@@ -230,7 +368,8 @@ def listar_respuestas(pendientes=True, limite=100):
         conn.close()
     return [{'id': r[0], 'ot': r[1], 'telefono': '+' + r[2], 'operario': r[3], 'texto': r[4], 'notas': r[5],
              'foto_url': r[6], 'recibida_at': str(r[7]) if r[7] else None,
-             'procesada_at': str(r[8]) if r[8] else None, 'resultado': r[9]} for r in filas]
+             'procesada_at': str(r[8]) if r[8] else None, 'resultado': r[9],
+             'responsable_avisado': r[10] == 'ok', 'aviso_responsable': r[10]} for r in filas]
 
 
 def marcar_procesada(rid, resultado='cerrada'):
