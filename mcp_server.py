@@ -231,7 +231,9 @@ TOOLS = [
     {
         'name': 'vehiculos',
         'title': 'Partes de vehículos',
-        'description': 'Partes de vehículos: id, matrícula, modelo, mes, km inicio, km fin, operario y fecha.',
+        'description': ('Partes de vehículos: id, matrícula, modelo, mes, km inicio, km fin, operario, fecha, '
+                        'próximo cambio de aceite (km), vencimiento de la ITV (DD/MM/AAAA), estado de neumáticos, '
+                        'conductores, mantenimientos realizados, observaciones y golpes.'),
         'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
         'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False},
     },
@@ -513,10 +515,17 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
         return {'resumenes': out, 'total': len(out), 'mes': mes}
 
     def t_vehiculos(_args):
-        rows = consulta("SELECT id, matricula, marca_modelo, mes, km_inicio, km_fin, operario, created_at "
-                        "FROM vehiculos ORDER BY created_at DESC")
-        v = [{'id': r[0], 'matricula': r[1], 'modelo': r[2], 'mes': r[3], 'km_inicio': r[4], 'km_fin': r[5],
-              'operario': nombre_operario(r[6] or ''), 'fecha': str(r[7])[:10] if r[7] else None} for r in rows]
+        rows = consulta("SELECT to_jsonb(v) FROM vehiculos v ORDER BY created_at DESC")
+        v = []
+        for (r,) in rows:
+            v.append({'id': r.get('id'), 'matricula': r.get('matricula'), 'modelo': r.get('marca_modelo'),
+                      'mes': r.get('mes'), 'km_inicio': r.get('km_inicio'), 'km_fin': r.get('km_fin'),
+                      'operario': nombre_operario(r.get('operario') or ''),
+                      'fecha': str(r.get('created_at'))[:10] if r.get('created_at') else None,
+                      'proximo_aceite': r.get('proximo_aceite'), 'proxima_itv': r.get('proxima_itv'),
+                      'neumaticos': r.get('estado_neumaticos'), 'conductores': r.get('conductores'),
+                      'mantenimientos': r.get('mantenimientos'), 'observaciones': r.get('observaciones'),
+                      'golpes': r.get('golpes')})
         return {'vehiculos': v, 'total': len(v)}
 
     def t_avisar(args):
