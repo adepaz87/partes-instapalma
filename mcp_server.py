@@ -20,6 +20,11 @@ Herramientas de avisos de OT (la base de datos de OT es la app de Claude):
     marcar_respuesta_procesada(id)     la app la marca al cerrar la OT (una sola vez)
     estado_aviso(sid)                  estado de entrega de un aviso
 
+Herramientas de pedidos de material (tabla pedidos_bot):
+    pedidos(estado?, desde?)           lista de pedidos e incidencias
+    importar_pedidos(pedidos)          alta de pedidos que vienen de la app (sin duplicar, por origen_id)
+    actualizar_pedido(id, ...)         cambia estado, proveedor o nota de un pedido
+
 Protección: cabecera  Authorization: Bearer <MCP_TOKEN>  (o  X-Api-Token, o el token
 en la ruta /mcp/<MCP_TOKEN>). Queda DESACTIVADO (503) sin la variable MCP_TOKEN.
 Las tres herramientas de datos consultan en una transacción de solo lectura.
@@ -33,12 +38,86 @@ from datetime import date, datetime
 from flask import Blueprint, Response, request
 
 PROTOCOL_VERSIONS = ('2025-06-18', '2025-03-26', '2024-11-05')
-SERVER_INFO = {'name': 'partes-instapalma', 'title': 'Bot de partes Instapalma', 'version': '1.1.0'}
+SERVER_INFO = {'name': 'partes-instapalma', 'title': 'Bot de partes Instapalma', 'version': '1.2.0'}
+
+ESTADOS_PEDIDO = ('pendiente_validacion', 'cursado', 'entregado', 'resuelto', 'anulado',
+                  'incidencia_registrada', 'incidencia_resuelta')
 
 MESES = {'enero': 1, 'febrero': 2, 'marzo': 3, 'abril': 4, 'mayo': 5, 'junio': 6, 'julio': 7, 'agosto': 8,
          'septiembre': 9, 'setiembre': 9, 'octubre': 10, 'noviembre': 11, 'diciembre': 12}
 
 TOOLS = [
+    {
+        'name': 'pedidos',
+        'title': 'Pedidos de material',
+        'description': ('Pedidos de material e incidencias de pedido del bot (tabla pedidos_bot): id, tipo (pedido|incidencia), '
+                        'obra, detalle, solicitante, estado (' + ', '.join(ESTADOS_PEDIDO) + '), proveedor, nota, origen_id, '
+                        'creado, validado_por, validado_at, entregado_at. Sin filtros devuelve los 500 más recientes.'),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'estado': {'type': 'string', 'description': 'Filtra por estado'},
+                'desde': {'type': 'string', 'description': 'Fecha mínima de creación, AAAA-MM-DD'},
+            },
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False},
+    },
+    {
+        'name': 'importar_pedidos',
+        'title': 'Importar pedidos',
+        'description': ('Da de alta en el bot pedidos que ya existían fuera de él (p. ej. en la app de compras). '
+                        'No envía ningún WhatsApp. Cada pedido lleva origen_id (id en la app): si ya se importó, se '
+                        'devuelve el id existente y no se duplica. Devuelve [{origen_id, id, nuevo}].'),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'pedidos': {
+                    'type': 'array', 'maxItems': 200,
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'origen_id': {'type': 'string'},
+                            'tipo': {'type': 'string', 'enum': ['pedido', 'incidencia']},
+                            'obra': {'type': 'string'},
+                            'detalle': {'type': 'string', 'description': 'Material (una línea por artículo)'},
+                            'solicitante': {'type': 'string'},
+                            'estado': {'type': 'string', 'enum': list(ESTADOS_PEDIDO)},
+                            'proveedor': {'type': 'string'},
+                            'nota': {'type': 'string'},
+                            'fecha': {'type': 'string', 'description': 'Fecha del pedido, AAAA-MM-DD o AAAA-MM-DDTHH:MM'},
+                            'cursado_at': {'type': 'string', 'description': 'Fecha en que se cursó, AAAA-MM-DD o AAAA-MM-DDTHH:MM'},
+                        },
+                        'required': ['origen_id', 'obra', 'detalle', 'estado'],
+                        'additionalProperties': False,
+                    },
+                },
+            },
+            'required': ['pedidos'],
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False},
+    },
+    {
+        'name': 'actualizar_pedido',
+        'title': 'Actualizar pedido',
+        'description': ('Cambia el estado, el proveedor o la nota de un pedido del bot. No envía WhatsApp. '
+                        'Al pasar a cursado guarda validado_por/validado_at; al pasar a entregado guarda entregado_at.'),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'id': {'type': 'integer'},
+                'estado': {'type': 'string', 'enum': list(ESTADOS_PEDIDO)},
+                'proveedor': {'type': 'string'},
+                'nota': {'type': 'string', 'description': 'Sustituye la nota del pedido'},
+                'por': {'type': 'string', 'description': 'Quién lo cambia (por defecto Alberto)'},
+            },
+            'required': ['id'],
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False},
+    },
+
     {
         'name': 'partes',
         'title': 'Partes de trabajo',
@@ -251,7 +330,137 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
         finally:
             conn.close()
 
+    def escribir(fn):
+        conn = get_db()
+        try:
+            cur = conn.cursor()
+            asegurar_pedidos(cur)
+            r = fn(cur)
+            conn.commit()
+            cur.close()
+            return r
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def asegurar_pedidos(cur):
+        # columnas nuevas de pedidos_bot (idempotente)
+        for col, tipo in (('proveedor', 'TEXT'), ('nota', 'TEXT'), ('origen_id', 'TEXT'), ('entregado_at', 'TIMESTAMP')):
+            cur.execute(f"ALTER TABLE pedidos_bot ADD COLUMN IF NOT EXISTS {col} {tipo}")
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS pedidos_bot_origen_id_key ON pedidos_bot (origen_id)")
+
+    def _ts(s):
+        if not s:
+            return None
+        s = str(s).strip().replace('T', ' ')
+        for f in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
+            try:
+                return datetime.strptime(s[:len(datetime.now().strftime(f))], f)
+            except ValueError:
+                pass
+        raise ToolError(f'fecha no válida: {s}')
+
+
     # ---- herramientas ----
+    def t_pedidos(args):
+        estado = args.get('estado')
+        if estado and estado not in ESTADOS_PEDIDO:
+            raise ToolError('estado no válido')
+
+        def leer(cur):
+            sql = ("SELECT id, tipo, obra, detalle, creado_por_nombre, estado, proveedor, nota, origen_id, created_at, "
+                   "validado_por, validado_at, entregado_at FROM pedidos_bot WHERE TRUE")
+            p = []
+            if estado:
+                sql += " AND estado=%s"; p.append(estado)
+            if args.get('desde'):
+                sql += " AND created_at >= %s"; p.append(_fecha_param(args['desde']))
+            cur.execute(sql + " ORDER BY created_at DESC LIMIT 500", p)
+            return cur.fetchall()
+        rows = escribir(leer)
+        ped = [{'id': r[0], 'tipo': r[1], 'obra': r[2], 'detalle': r[3], 'solicitante': r[4], 'estado': r[5],
+                'proveedor': r[6], 'nota': r[7], 'origen_id': r[8], 'creado': str(r[9]) if r[9] else None,
+                'validado_por': r[10], 'validado_at': str(r[11]) if r[11] else None,
+                'entregado_at': str(r[12]) if r[12] else None} for r in rows]
+        return {'pedidos': ped, 'total': len(ped)}
+
+    def t_importar(args):
+        lista = args.get('pedidos')
+        if not isinstance(lista, list) or not lista:
+            raise ToolError('pedidos debe ser una lista no vacía')
+        if len(lista) > 200:
+            raise ToolError('máximo 200 pedidos por llamada')
+        for p in lista:
+            for k in ('origen_id', 'obra', 'detalle', 'estado'):
+                if not str(p.get(k) or '').strip():
+                    raise ToolError(f'falta {k} en un pedido')
+            if p['estado'] not in ESTADOS_PEDIDO:
+                raise ToolError(f"estado no válido: {p['estado']}")
+
+        def alta(cur):
+            out = []
+            for p in lista:
+                oid = str(p['origen_id']).strip()
+                cur.execute("SELECT id FROM pedidos_bot WHERE origen_id=%s", (oid,))
+                ya = cur.fetchone()
+                if ya:
+                    out.append({'origen_id': oid, 'id': ya[0], 'nuevo': False})
+                    continue
+                est = p['estado']
+                creado = _ts(p.get('fecha')) or datetime.now()
+                cursado = _ts(p.get('cursado_at')) if est in ('cursado', 'entregado', 'resuelto') else None
+                cur.execute(
+                    "INSERT INTO pedidos_bot (tipo, obra, detalle, creado_por_numero, creado_por_nombre, estado, "
+                    "validado_por, validado_at, created_at, updated_at, proveedor, nota, origen_id, entregado_at) "
+                    "VALUES (%s,%s,%s,NULL,%s,%s,%s,%s,%s,NOW(),%s,%s,%s,%s) RETURNING id",
+                    (p.get('tipo') or 'pedido', str(p['obra']).strip(), str(p['detalle']).strip(),
+                     str(p.get('solicitante') or '').strip() or None, est,
+                     'Alberto' if cursado or est in ('cursado', 'entregado', 'resuelto') else None,
+                     cursado, creado, str(p.get('proveedor') or '').strip() or None,
+                     str(p.get('nota') or '').strip() or None, oid,
+                     datetime.now() if est == 'entregado' else None))
+                out.append({'origen_id': oid, 'id': cur.fetchone()[0], 'nuevo': True})
+            return out
+        r = escribir(alta)
+        return {'importados': r, 'nuevos': sum(1 for x in r if x['nuevo']), 'total': len(r)}
+
+    def t_actualizar(args):
+        try:
+            pid = int(args.get('id'))
+        except (TypeError, ValueError):
+            raise ToolError('id debe ser un número')
+        est = args.get('estado')
+        if est and est not in ESTADOS_PEDIDO:
+            raise ToolError('estado no válido')
+        if not any(args.get(k) is not None for k in ('estado', 'proveedor', 'nota')):
+            raise ToolError('nada que cambiar')
+        por = str(args.get('por') or 'Alberto')
+
+        def cambiar(cur):
+            sets, p = ['updated_at=NOW()'], []
+            if est:
+                sets.append('estado=%s'); p.append(est)
+            if est == 'cursado':
+                sets.append('validado_por=COALESCE(validado_por, %s)'); p.append(por)
+                sets.append('validado_at=COALESCE(validado_at, NOW())')
+            if est == 'entregado':
+                sets.append('entregado_at=COALESCE(entregado_at, NOW())')
+            if args.get('proveedor') is not None:
+                sets.append('proveedor=%s'); p.append(str(args['proveedor']).strip() or None)
+            if args.get('nota') is not None:
+                sets.append('nota=%s'); p.append(str(args['nota']).strip() or None)
+            cur.execute(f"UPDATE pedidos_bot SET {', '.join(sets)} WHERE id=%s "
+                        "RETURNING id, estado, proveedor, nota, validado_at, entregado_at", p + [pid])
+            return cur.fetchone()
+        r = escribir(cambiar)
+        if not r:
+            raise ToolError(f'no existe el pedido #{pid}')
+        return {'id': r[0], 'estado': r[1], 'proveedor': r[2], 'nota': r[3],
+                'validado_at': str(r[4]) if r[4] else None, 'entregado_at': str(r[5]) if r[5] else None}
+
+
     def t_partes(args):
         cols = ("id, numero_parte, fecha, operario, cliente, obra, operarios, albaranes, material_stock, "
                 "devolucion_almacen, descripcion, terminado, tiempo_restante, created_at, verificaciones_finalizacion")
@@ -374,7 +583,8 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
     HANDLERS = {'partes': t_partes, 'resumenes': t_resumenes, 'vehiculos': t_vehiculos,
                 'avisar_operario': t_avisar, 'avisar_responsable': t_responsable,
                 'respuestas_operarios': t_respuestas,
-                'marcar_respuesta_procesada': t_marcar, 'estado_aviso': t_estado}
+                'marcar_respuesta_procesada': t_marcar, 'estado_aviso': t_estado,
+                'pedidos': t_pedidos, 'importar_pedidos': t_importar, 'actualizar_pedido': t_actualizar}
 
     # ---- protocolo ----
     def autorizado(token_ruta=None):
