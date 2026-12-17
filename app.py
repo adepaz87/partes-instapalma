@@ -2117,6 +2117,33 @@ INIT_VEHICULOS_SQL = """
     )
 """
 
+def fecha_itv(texto):
+    """Fecha de vencimiento de la ITV como DD/MM/AAAA, o None si no se entiende. Acepta DD/MM/AAAA, DD-MM-AA y MM/AAAA (último día del mes)."""
+    import re, calendar
+    t = (texto or '').strip().replace('-', '/').replace('.', '/').replace(' ', '')
+    m = re.fullmatch(r'(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})', t)
+    if m:
+        d, mo, a = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if a < 100:
+            a += 2000
+    else:
+        m = re.fullmatch(r'(\d{1,2})/(\d{2}|\d{4})', t)
+        if not m:
+            return None
+        mo, a = int(m.group(1)), int(m.group(2))
+        if a < 100:
+            a += 2000
+        if not 1 <= mo <= 12:
+            return None
+        d = calendar.monthrange(a, mo)[1]
+    try:
+        f = datetime(a, mo, d)
+    except ValueError:
+        return None
+    if not 2000 <= f.year <= 2100:
+        return None
+    return f.strftime('%d/%m/%Y')
+
 def iniciar_vehiculo(numero):
     try:
         conn = get_db(); cur = conn.cursor()
@@ -2124,7 +2151,7 @@ def iniciar_vehiculo(numero):
             'tipo': 'vehiculo',
             'operario': numero,
             'matricula': '', 'marca_modelo': '', 'mes': '',
-            'km_inicio': '', 'km_fin': '', 'proximo_aceite': '',
+            'km_inicio': '', 'km_fin': '', 'proximo_aceite': '', 'proxima_itv': '',
             'estado_neumaticos': '', 'conductores': '',
             'mantenimientos': '', 'observaciones': '', 'golpes': '',
             'fecha': datetime.now().strftime('%d/%m/%Y')
@@ -2143,11 +2170,12 @@ def guardar_vehiculo(datos, numero_operario):
     try:
         conn = get_db()
         cur = conn.cursor()
+        cur.execute("ALTER TABLE vehiculos ADD COLUMN IF NOT EXISTS proxima_itv VARCHAR(20)")
         cur.execute("""
             INSERT INTO vehiculos (matricula, marca_modelo, mes, km_inicio, km_fin,
                 proximo_aceite, estado_neumaticos, conductores, mantenimientos,
-                observaciones, golpes, operario)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                observaciones, golpes, operario, proxima_itv)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING id
         """, (
             datos.get('matricula',''), datos.get('marca_modelo',''),
@@ -2155,7 +2183,7 @@ def guardar_vehiculo(datos, numero_operario):
             datos.get('proximo_aceite',''), datos.get('estado_neumaticos',''),
             datos.get('conductores',''), datos.get('mantenimientos',''),
             datos.get('observaciones',''), datos.get('golpes',''),
-            numero_operario
+            numero_operario, datos.get('proxima_itv','')
         ))
         vid = cur.fetchone()[0]
         conn.commit()
@@ -2589,14 +2617,13 @@ def generar_pdf_vehiculo(datos):
     elements.append(Paragraph("KILÓMETROS", sec_style))
     t_km = Table([
         ['Km inicio mes', datos.get('km_inicio',''), 'Km fin mes', datos.get('km_fin','')],
-        ['Próximo cambio aceite (km)', datos.get('proximo_aceite',''), '', ''],
+        ['Próximo cambio aceite (km)', datos.get('proximo_aceite',''), 'Vence ITV', datos.get('proxima_itv','') or '—'],
     ], colWidths=[5*cm, 4.5*cm, 4*cm, 3.5*cm])
     t_km.setStyle(TableStyle([
         ('BACKGROUND',(0,0),(0,-1),GRIS),('BACKGROUND',(2,0),(2,-1),GRIS),
         ('FONTNAME',(0,0),(0,-1),'Helvetica-Bold'),('FONTNAME',(2,0),(2,-1),'Helvetica-Bold'),
         ('FONTSIZE',(0,0),(-1,-1),9),
         ('GRID',(0,0),(-1,-1),0.5,colors.lightgrey),('PADDING',(0,0),(-1,-1),6),
-        ('SPAN',(1,1),(3,1)),
     ]))
     elements.append(t_km)
     elements.append(Spacer(1,0.3*cm))
@@ -2685,6 +2712,7 @@ def generar_resumen_vehiculo(datos):
         f"📅 Mes: {datos.get('mes','')}\n"
         f"📍 Km inicio: {datos.get('km_inicio','')} | Km fin: {datos.get('km_fin','')}\n"
         f"🔧 Próx. aceite: {datos.get('proximo_aceite','')} km\n"
+        f"🛂 Vence ITV: {datos.get('proxima_itv','')}\n"
         f"🔴 Neumáticos: {datos.get('estado_neumaticos','')}\n"
         f"👤 Conductores:\n{datos.get('conductores','')}\n"
         f"🛠️ Mantenimientos:\n{datos.get('mantenimientos','')}\n"
@@ -4251,18 +4279,27 @@ def webhook():
 
     elif paso == 'v_aceite':
         set_dato(numero, 'proximo_aceite', incoming_msg)
-        set_paso(numero, 'v_neumaticos')
-        msg.body(
-            "7️⃣ *Estado de los neumáticos*\n\n"
-            "_Ejemplo: Delanteros OK, traseros con desgaste_\n"
-            "Si están bien, escribe: *OK*"
-        )
+        set_paso(numero, 'v_itv')
+        msg.body("7️⃣ ¿Cuándo *vence la ITV*? (fecha de la tarjeta o de la pegatina)\n_Ejemplo: 15/03/2027_")
+
+    elif paso == 'v_itv':
+        itv = fecha_itv(incoming_msg)
+        if not itv:
+            msg.body("No entiendo la fecha. Escríbela así: *DD/MM/AAAA* (o *MM/AAAA*).\n_Ejemplo: 15/03/2027_")
+        else:
+            set_dato(numero, 'proxima_itv', itv)
+            set_paso(numero, 'v_neumaticos')
+            msg.body(
+                "8️⃣ *Estado de los neumáticos*\n\n"
+                "_Ejemplo: Delanteros OK, traseros con desgaste_\n"
+                "Si están bien, escribe: *OK*"
+            )
 
     elif paso == 'v_neumaticos':
         set_dato(numero, 'estado_neumaticos', incoming_msg)
         set_paso(numero, 'v_conductores')
         msg.body(
-            "8️⃣ *Conductores del mes*\n\n"
+            "9️⃣ *Conductores del mes*\n\n"
             "Escribe uno por línea con fechas:\n"
             "_NOMBRE - desde - hasta_\n"
             "Ejemplo:\n"
@@ -4275,7 +4312,7 @@ def webhook():
         set_dato(numero, 'conductores', incoming_msg)
         set_paso(numero, 'v_mantenimientos')
         msg.body(
-            "9️⃣ *Mantenimientos realizados*\n\n"
+            "🔟 *Mantenimientos realizados*\n\n"
             "Escribe uno por línea:\n"
             "_CONCEPTO - FECHA - KM_\n"
             "Ejemplo:\n"
@@ -4289,7 +4326,7 @@ def webhook():
         set_dato(numero, 'mantenimientos', val)
         set_paso(numero, 'v_observaciones')
         msg.body(
-            "🔟 *Observaciones y próximos mantenimientos*\n\n"
+            "1️⃣1️⃣ *Observaciones y próximos mantenimientos*\n\n"
             "Escribe lo que necesites.\n"
             "Si no hay, escribe: *ninguno*"
         )
@@ -4299,7 +4336,7 @@ def webhook():
         set_dato(numero, 'observaciones', val)
         set_paso(numero, 'v_golpes')
         msg.body(
-            "1️⃣1️⃣ *Golpes y desperfectos*\n\n"
+            "1️⃣2️⃣ *Golpes y desperfectos*\n\n"
             "Describe cualquier daño visible.\n"
             "Si no hay, escribe: *ninguno*"
         )
@@ -6118,6 +6155,15 @@ def panel_vehiculos():
     from flask import Response
     return Response(html, mimetype='text/html')
 
+def itv_de_vehiculo(v_id):
+    try:
+        conn = get_db(); cur = conn.cursor()
+        cur.execute("SELECT to_jsonb(v)->>'proxima_itv' FROM vehiculos v WHERE id=%s", (v_id,))
+        r = cur.fetchone(); cur.close(); conn.close()
+        return (r[0] if r else '') or ''
+    except Exception:
+        return ''
+
 @app.route('/vehiculos/<int:v_id>/pdf')
 def descargar_pdf_vehiculo(v_id):
     try:
@@ -6133,7 +6179,8 @@ def descargar_pdf_vehiculo(v_id):
         'km_inicio': r[4], 'km_fin': r[5], 'proximo_aceite': r[6],
         'estado_neumaticos': r[7], 'conductores': r[8], 'mantenimientos': r[9],
         'observaciones': r[10], 'golpes': r[11],
-        'fecha': str(r[13])[:10] if r[13] else ''
+        'fecha': str(r[13])[:10] if r[13] else '',
+        'proxima_itv': itv_de_vehiculo(v_id)
     }
     pdf_bytes = generar_pdf_vehiculo(datos)
     mat = (r[1] or 'VEHICULO').replace(' ','_').upper()
