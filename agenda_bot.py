@@ -185,10 +185,10 @@ AYUDA = (
     "• *hecho 3* · *curso 3* · *pendiente 3*\n"
     "• *prio 3* (marca/quita ★) · *nota 3 texto*\n"
     "• *ver 3* · *borrar 3*\n"
-    "• *+ texto* añade al bloque abierto\n"
-    "  *+ Persona: texto* con persona/cliente\n"
+    "• *nueva texto* (o *+ texto*) añade al bloque abierto\n"
+    "  *nueva Persona: texto* con persona/cliente\n"
     "• *buscar palabra* · *hoy* (prioritarios)\n"
-    "• *recordar 3 mañana 9* · *recuérdame llamar a X el lunes 8:30*\n"
+    "• *recordatorio 3 mañana 9* · *recuérdame llamar a X el lunes 8:30*\n"
     "• *recordatorios* (ver y *quitar N*)\n"
     "• *agenda* resumen · *salir* para volver al bot"
 )
@@ -227,7 +227,10 @@ def _listar(cur, numero, titulo, lista, cat=None, vacio='Nada abierto aquí.', a
         lineas.append(vacio)
     if cortado:
         lineas.append(f"\n…y {cortado} más (abre el tablero o usa *buscar*).")
-    lineas.append("\n_hecho N · curso N · nota N … · + nueva · ? ayuda_")
+    lineas.append("\n_hecho N · curso N · nota N … · ? ayuda_\n"
+                  "🗑️ *borrar N*\n"
+                  "⏰ *recordatorio N mañana 9*\n"
+                  "➕ *nueva texto*")
     _guardar_sesion(cur, numero, cat=cat, lista=ids)
     return '\n'.join(lineas)
 
