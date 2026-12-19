@@ -29,6 +29,8 @@ Agenda de Alberto (tablero «Seguimiento operativo»; por WhatsApp escribiendo �
     agenda_sincronizar(items)          el tablero manda su copia de tareas al bot
     agenda_cambios_pendientes()        cambios hechos por WhatsApp que el tablero debe aplicar
     agenda_marcar_aplicados(ids)       el tablero los marca al guardarlos
+    agenda_recordatorios()             recordatorios pendientes de enviar a Alberto
+    agenda_crear_recordatorio(...)     programa un recordatorio que el bot le enviará
 
 Protección: cabecera  Authorization: Bearer <MCP_TOKEN>  (o  X-Api-Token, o el token
 en la ruta /mcp/<MCP_TOKEN>). Queda DESACTIVADO (503) sin la variable MCP_TOKEN.
@@ -52,6 +54,21 @@ MESES = {'enero': 1, 'febrero': 2, 'marzo': 3, 'abril': 4, 'mayo': 5, 'junio': 6
          'septiembre': 9, 'setiembre': 9, 'octubre': 10, 'noviembre': 11, 'diciembre': 12}
 
 TOOLS = [
+    {
+        'name': 'agenda_recordatorios',
+        'title': 'Agenda: recordatorios pendientes',
+        'description': 'Recordatorios de la agenda de Alberto que el bot aún tiene que enviarle por WhatsApp (o que no le llegaron).',
+        'inputSchema': {'type': 'object', 'properties': {}},
+        'annotations': {'readOnlyHint': True},
+    },
+    {
+        'name': 'agenda_crear_recordatorio',
+        'title': 'Agenda: crear recordatorio',
+        'description': 'Programa un recordatorio que el bot enviará a Alberto por WhatsApp. cuando: fecha y hora de Canarias AAAA-MM-DDTHH:MM. item_id opcional (tarea del tablero).',
+        'inputSchema': {'type': 'object', 'properties': {
+            'texto': {'type': 'string'}, 'cuando': {'type': 'string'}, 'item_id': {'type': 'string'}},
+            'required': ['texto', 'cuando']},
+    },
     {
         'name': 'agenda_sincronizar',
         'title': 'Agenda: copia del tablero',
@@ -627,13 +644,41 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
         except (TypeError, ValueError):
             raise ToolError('ids debe ser una lista de números')
 
+    def t_agenda_recs(_args):
+        import agenda_bot as A, agenda_recordatorios as R
+        conn = get_db()
+        try:
+            filas = R.pendientes(conn.cursor())
+        finally:
+            conn.close()
+        r = [{'id': i, 'item_id': it, 'texto': t, 'cuando': R.iso_local(c), 'estado': e} for i, it, t, c, e in filas]
+        return {'recordatorios': r, 'total': len(r)}
+
+    def t_agenda_crear_rec(args):
+        import agenda_bot as A, agenda_recordatorios as R
+        texto = str(args.get('texto') or '').strip()
+        cuando = R.de_iso_local(args.get('cuando'))
+        if not texto or cuando is None:
+            raise ToolError('faltan texto o cuando (AAAA-MM-DDTHH:MM)')
+        if cuando <= A._ahora():
+            raise ToolError('esa hora ya ha pasado')
+        conn = get_db()
+        try:
+            cur = conn.cursor()
+            rid = R.crear(cur, texto, cuando, (str(args['item_id'])[:80] if args.get('item_id') else None), 'claude')
+            conn.commit()
+        finally:
+            conn.close()
+        return {'id': rid, 'cuando': R.iso_local(cuando), 'texto': texto}
+
     HANDLERS = {'partes': t_partes, 'resumenes': t_resumenes, 'vehiculos': t_vehiculos,
                 'avisar_operario': t_avisar, 'avisar_responsable': t_responsable,
                 'respuestas_operarios': t_respuestas,
                 'marcar_respuesta_procesada': t_marcar, 'estado_aviso': t_estado,
                 'pedidos': t_pedidos, 'importar_pedidos': t_importar, 'actualizar_pedido': t_actualizar,
                 'agenda_sincronizar': t_agenda_sync, 'agenda_cambios_pendientes': t_agenda_cambios,
-                'agenda_marcar_aplicados': t_agenda_marcar}
+                'agenda_marcar_aplicados': t_agenda_marcar,
+                'agenda_recordatorios': t_agenda_recs, 'agenda_crear_recordatorio': t_agenda_crear_rec}
 
     # ---- protocolo ----
     def autorizado(token_ruta=None):

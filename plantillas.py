@@ -72,6 +72,12 @@ PLANTILLAS = {
         'ejemplo': {'1': 'Toño', '2': '172', '3': 'SPAR Mederos',
                     '4': 'Revisión del cuadro eléctrico', '5': '172'},
     },
+    'recordatorio_agenda': {
+        # Recordatorio de la agenda de Alberto (llega aunque no haya escrito al bot en 24 h).
+        'body': ('Recordatorio de tu agenda: {{1}}. Responde hecha para marcarla '
+                 'o posponer 1h para que te lo recuerde más tarde.'),
+        'ejemplo': {'1': 'Llamar a Raquel por el presupuesto del Muelle'},
+    },
     'documento_mantenimiento': {
         'body': 'Le enviamos el {{1}} de {{2}} con fecha {{3}}. Tiene el documento adjunto.',
         'media': True,
