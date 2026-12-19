@@ -100,6 +100,8 @@ def asegurar_tablas():
                 clave TEXT PRIMARY KEY,
                 valor JSONB
             )""")
+        import agenda_recordatorios as R
+        R.asegurar_tabla(cur)
         conn.commit()
     finally:
         conn.close()
@@ -186,6 +188,8 @@ AYUDA = (
     "• *+ texto* añade al bloque abierto\n"
     "  *+ Persona: texto* con persona/cliente\n"
     "• *buscar palabra* · *hoy* (prioritarios)\n"
+    "• *recordar 3 mañana 9* · *recuérdame llamar a X el lunes 8:30*\n"
+    "• *recordatorios* (ver y *quitar N*)\n"
     "• *agenda* resumen · *salir* para volver al bot"
 )
 
@@ -212,7 +216,8 @@ def _listar(cur, numero, titulo, lista, cat=None, vacio='Nada abierto aquí.', a
         n = len(ids) + 1
         estrella = '★ ' if it.get('prioridad') else ''
         extra = '' if agrupar or not g else f" — _{_corta(g, 30)}_"
-        bloque.append(f"{n}. {_icono(it)} {estrella}{_corta(it.get('texto'))}{extra}")
+        reloj = ' ⏰' if _recordatorio_futuro(it) else ''
+        bloque.append(f"{n}. {_icono(it)} {estrella}{_corta(it.get('texto'))}{reloj}{extra}")
         if sum(len(x) + 1 for x in lineas + bloque) > MAX_CHARS - 120:
             cortado = len(lista) - len(ids)
             break
@@ -225,6 +230,14 @@ def _listar(cur, numero, titulo, lista, cat=None, vacio='Nada abierto aquí.', a
     lineas.append("\n_hecho N · curso N · nota N … · + nueva · ? ayuda_")
     _guardar_sesion(cur, numero, cat=cat, lista=ids)
     return '\n'.join(lineas)
+
+
+def _recordatorio_futuro(it):
+    if not it.get('recordatorio'):
+        return None
+    import agenda_recordatorios as R
+    dt = R.de_iso_local(it['recordatorio'])
+    return dt if dt and dt > _ahora() else None
 
 
 def _resumen(cur, numero):
@@ -245,7 +258,11 @@ def _resumen(cur, numero):
         lineas.append("_Aún no se ha sincronizado con el tablero: ábrelo una vez en Claude._")
     if pend:
         lineas.append(f"_{pend} cambio(s) tuyos esperando a que se abra el tablero._")
-    lineas.append("\nEscribe el número del bloque, *hoy* para prioritarios, *?* ayuda o *salir*.")
+    import agenda_recordatorios as R
+    recs = R.pendientes(cur)
+    if recs:
+        lineas.append(f"⏰ {len(recs)} recordatorio(s); el próximo {R.fmt(recs[0][3])}: {_corta(recs[0][2], 50)}")
+    lineas.append("\nEscribe el número del bloque, *hoy* para prioritarios, *recordatorios*, *?* ayuda o *salir*.")
     _guardar_sesion(cur, numero, lista=[])
     return '\n'.join(lineas)
 
@@ -274,6 +291,10 @@ def _detalle(it):
         lineas.append(f"Desde: {_fecha(it['alta'])}")
     if it.get('nota'):
         lineas.append(f"📝 {_corta(it['nota'], 700)}")
+    rec = _recordatorio_futuro(it)
+    if rec:
+        import agenda_recordatorios as R
+        lineas.append(f"⏰ Recordatorio {R.fmt(rec)}")
     return '\n'.join(lineas)
 
 
@@ -286,10 +307,14 @@ def _fecha(s):
 
 # ---------------------------------------------------------------- entrada
 
-def procesar(numero, texto):
-    """Devuelve la respuesta si el mensaje es de la agenda, o None para que siga el bot."""
+def procesar(numero, texto, en_flujo=False):
+    """Devuelve la respuesta si el mensaje es de la agenda, o None para que siga el bot.
+
+    en_flujo: Alberto está a mitad de otra gestión del bot (no se toman «hecha»/«posponer» sueltos)."""
     if not es_alberto(numero):
         return None
+    import agenda_recordatorios as R
+    _en_hilo(R.entregar_fallidos)
     numero = _limpio(numero)
     t = _norm(texto)
     if not t:
@@ -298,12 +323,16 @@ def procesar(numero, texto):
     try:
         cur = conn.cursor()
         ses = _sesion(cur, numero)
+        original = str(texto).strip()
         if ses is None:
-            if t not in ('agenda', 'mi agenda', 'agenda?'):
-                return None
-            r = _resumen(cur, numero)
+            if t in ('agenda', 'mi agenda', 'agenda?'):
+                r = _resumen(cur, numero)
+            else:
+                r = R.orden(cur, numero, None, original, t, en_flujo)
+                if r is None:
+                    return None
         else:
-            r = _orden(cur, numero, ses, str(texto).strip(), t)
+            r = R.orden(cur, numero, ses, original, t) or _orden(cur, numero, ses, original, t)
         conn.commit()
         return r
     except Exception:
@@ -313,12 +342,24 @@ def procesar(numero, texto):
         conn.close()
 
 
+def _en_hilo(fn):
+    import threading
+    def correr():
+        try:
+            fn()
+        except Exception as e:
+            print(f'Agenda ({fn.__name__}): {e}', flush=True)
+    threading.Thread(target=correr, daemon=True).start()
+
+
 def _item_por_num(cur, ses, n):
     lista = ses.get('lista') or []
     if not (1 <= n <= len(lista)):
         return None, ("No tengo la tarea %d en la última lista. Abre un bloque (*1*-*7*) "
                       "y usa el número que sale delante." % n)
     iid = lista[n - 1]
+    if str(iid).startswith('r:'):
+        return None, "Ese número es de la lista de recordatorios: usa *quitar %d* para anularlo." % n
     it = next((i for i in _vista(cur) if i['id'] == iid), None)
     if not it:
         return None, "Esa tarea ya no está en el tablero."
@@ -380,6 +421,8 @@ def _orden(cur, numero, ses, original, t):
         ahora = _ahora().isoformat(timespec='seconds')
         if accion in ('borrar', 'eliminar'):
             _encolar(cur, it['id'], 'borrar', {})
+            import agenda_recordatorios as R
+            R.anular_de_item(cur, it['id'])
             _guardar_sesion(cur, numero)
             return f"🗑️ Borrada: {_corta(it.get('texto'), 120)}"
         if accion == 'nota':
@@ -402,6 +445,9 @@ def _orden(cur, numero, ses, original, t):
         estado = ('hecho' if accion in ('hecho', 'hecha', 'terminado', 'terminada', 'ok')
                   else 'en_curso' if accion in ('curso', 'en curso', 'empezar') else 'pendiente')
         _encolar(cur, it['id'], 'actualizar', {'estado': estado, 'actualizado': ahora})
+        if estado == 'hecho':
+            import agenda_recordatorios as R
+            R.anular_de_item(cur, it['id'])
         _guardar_sesion(cur, numero)
         return f"{_icono({'estado': estado})} {ESTADOS[estado]}: {_corta(it.get('texto'), 120)}"
 
@@ -445,7 +491,7 @@ def _nueva(cur, numero, ses, texto):
 # ---------------------------------------------------------------- para el tablero (MCP)
 
 CAMPOS = ('cat', 'grupo', 'texto', 'estado', 'prioridad', 'nota', 'alta', 'actualizado',
-          'origen', 'n', 'grupoOrden')
+          'origen', 'n', 'grupoOrden', 'recordatorio')
 
 
 def sincronizar(items):
@@ -468,6 +514,8 @@ def sincronizar(items):
         cur.execute("""INSERT INTO agenda_meta (clave, valor) VALUES ('ultima_sync', %s)
                        ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor""",
                     (json.dumps(datetime.utcnow().isoformat(timespec='seconds')),))
+        import agenda_recordatorios as R
+        R.desde_tablero(cur, limpios)
         conn.commit()
         return len(limpios)
     finally:
