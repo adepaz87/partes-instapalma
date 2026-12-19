@@ -2802,6 +2802,17 @@ def webhook():
         msg.body("🔄 Conversación reiniciada. Escribe *parte* para comenzar de nuevo.")
         return str(resp)
 
+    # Agenda de Alberto («agenda»): apartado aparte del menú, solo para su número.
+    try:
+        import agenda_bot as _agenda
+        _resp_agenda = _agenda.procesar(numero, incoming_msg)
+    except Exception as _e_agenda:
+        print(f'Error en la agenda: {_e_agenda}', flush=True)
+        _resp_agenda = None
+    if _resp_agenda:
+        msg.body(_resp_agenda)
+        return str(resp) if not use_meta else ('OK', 200)
+
     # Gestión prioritaria de aprobación por Alberto. Debe ejecutarse antes de
     # cualquier flujo activo (herramienta, vehículos, etc.).
     _numero_aprobador = numero.replace('whatsapp:', '').replace('+', '').strip()
@@ -8811,3 +8822,10 @@ try:
     _ot_respuestas.asegurar_tablas()
 except Exception as _e_ot_resp:
     print(f'Error creando tablas de avisos de OT: {_e_ot_resp}', flush=True)
+
+# ── Agenda de Alberto por WhatsApp (tablero «Seguimiento operativo» de Claude) ──
+try:
+    import agenda_bot as _agenda_bot
+    _agenda_bot.asegurar_tablas()
+except Exception as _e_agenda_tablas:
+    print(f'Error creando tablas de la agenda: {_e_agenda_tablas}', flush=True)

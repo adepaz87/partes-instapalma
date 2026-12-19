@@ -1,0 +1,501 @@
+"""
+Agenda de Alberto por WhatsApp (tablero «Seguimiento operativo» de Claude).
+
+Es un apartado aparte del menú del bot: solo responde al número de Alberto y se
+abre escribiendo «agenda». Los demás usuarios nunca lo ven.
+
+Los datos siguen siendo del tablero de Claude. El bot guarda:
+  - agenda_items:   copia del tablero que el propio tablero le envía (agenda_sincronizar)
+  - agenda_cambios: lo que Alberto cambia por WhatsApp, en cola hasta que el tablero
+                    lo recoge (agenda_cambios_pendientes) y lo aplica
+                    (agenda_marcar_aplicados)
+Lo que el bot enseña es la copia + los cambios aún en cola, así Alberto ve sus
+cambios al momento aunque el tablero no esté abierto.
+"""
+import json
+import os
+import re
+import secrets
+import time
+from datetime import datetime, timedelta
+
+import psycopg2
+
+try:
+    from zoneinfo import ZoneInfo
+    _TZ = ZoneInfo('Atlantic/Canary')
+except Exception:          # pragma: no cover
+    _TZ = None
+
+ALBERTO = '34690875940'
+MINUTOS_SESION = 20
+MAX_CHARS = 1450
+
+CATS = [('urgente', 'Urgentes'), ('facturacion', 'Facturación'), ('pagos', 'Pagos'),
+        ('obras', 'Obras'), ('operativo', 'Pendientes por persona'),
+        ('administracion', 'Administración'), ('proyectos', 'Proyectos')]
+CAT_NOMBRE = dict(CATS)
+ESTADOS = {'pendiente': 'Pendiente', 'en_curso': 'En curso', 'hecho': 'Hecho'}
+_SIN_TILDES = str.maketrans('áéíóúüñÁÉÍÓÚÜÑ', 'aeiouunAEIOUUN')
+_ALIAS_CAT = {
+    'urgente': 'urgente', 'urgentes': 'urgente', 'u': 'urgente',
+    'facturacion': 'facturacion', 'factura': 'facturacion', 'facturas': 'facturacion',
+    'pagos': 'pagos', 'pago': 'pagos',
+    'obras': 'obras', 'obra': 'obras',
+    'operativo': 'operativo', 'personas': 'operativo', 'persona': 'operativo', 'pendientes': 'operativo',
+    'administracion': 'administracion', 'admin': 'administracion',
+    'proyectos': 'proyectos', 'proyecto': 'proyectos',
+}
+
+
+def _db():
+    return psycopg2.connect(os.environ.get('DATABASE_URL', ''))
+
+
+def _ahora():
+    return datetime.now(_TZ) if _TZ else datetime.now()
+
+
+def _norm(t):
+    return re.sub(r'\s+', ' ', str(t or '').translate(_SIN_TILDES).lower()).strip()
+
+
+def _limpio(numero):
+    d = re.sub(r'\D', '', str(numero or ''))
+    return d[2:] if d.startswith('00') else d
+
+
+def es_alberto(numero):
+    return _limpio(numero) == ALBERTO
+
+
+def asegurar_tablas():
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS agenda_items (
+                id TEXT PRIMARY KEY,
+                datos JSONB NOT NULL,
+                sincronizado_at TIMESTAMP DEFAULT NOW()
+            )""")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS agenda_cambios (
+                id SERIAL PRIMARY KEY,
+                item_id TEXT NOT NULL,
+                accion VARCHAR(20) NOT NULL,
+                datos JSONB NOT NULL DEFAULT '{}'::jsonb,
+                creado_at TIMESTAMP DEFAULT NOW(),
+                aplicado_at TIMESTAMP
+            )""")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS agenda_sesion (
+                numero VARCHAR(20) PRIMARY KEY,
+                hasta TIMESTAMP NOT NULL,
+                cat TEXT,
+                lista JSONB NOT NULL DEFAULT '[]'::jsonb
+            )""")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS agenda_meta (
+                clave TEXT PRIMARY KEY,
+                valor JSONB
+            )""")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- datos
+
+def _cambios_pendientes(cur):
+    cur.execute("SELECT id, item_id, accion, datos, creado_at FROM agenda_cambios "
+                "WHERE aplicado_at IS NULL ORDER BY id")
+    return cur.fetchall()
+
+
+def _vista(cur):
+    """Copia del tablero con los cambios de WhatsApp aún no aplicados encima."""
+    cur.execute("SELECT id, datos FROM agenda_items")
+    items = {i: dict(d, id=i) for i, d in cur.fetchall()}
+    for _cid, iid, accion, datos, _c in _cambios_pendientes(cur):
+        if accion == 'crear':
+            items[iid] = dict(datos, id=iid)
+        elif accion == 'borrar':
+            items.pop(iid, None)
+        elif iid in items:
+            items[iid].update(datos)
+    return list(items.values())
+
+
+def _ordenar(items):
+    return sorted(items, key=lambda i: (0 if not i.get('grupo') else 1,
+                                        _numv(i.get('grupoOrden')),
+                                        str(i.get('grupo') or ''),
+                                        _numv(i.get('n')),
+                                        str(i.get('texto') or '')))
+
+
+def _numv(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 999.0
+
+
+def _abiertos(items, cat=None):
+    return [i for i in items if i.get('estado') != 'hecho' and (cat is None or i.get('cat') == cat)]
+
+
+def _encolar(cur, item_id, accion, datos):
+    cur.execute("INSERT INTO agenda_cambios (item_id, accion, datos) VALUES (%s, %s, %s)",
+                (item_id, accion, json.dumps(datos, ensure_ascii=False)))
+
+
+# ---------------------------------------------------------------- sesión
+
+def _sesion(cur, numero):
+    cur.execute("SELECT hasta, cat, lista FROM agenda_sesion WHERE numero = %s", (numero,))
+    r = cur.fetchone()
+    if not r or r[0] < datetime.utcnow():
+        return None
+    return {'cat': r[1], 'lista': r[2] or []}
+
+
+def _guardar_sesion(cur, numero, cat=None, lista=None):
+    hasta = datetime.utcnow() + timedelta(minutes=MINUTOS_SESION)
+    cur.execute("""
+        INSERT INTO agenda_sesion (numero, hasta, cat, lista) VALUES (%s, %s, %s, %s)
+        ON CONFLICT (numero) DO UPDATE SET hasta = EXCLUDED.hasta,
+            cat = COALESCE(EXCLUDED.cat, agenda_sesion.cat),
+            lista = CASE WHEN %s THEN EXCLUDED.lista ELSE agenda_sesion.lista END""",
+                (numero, hasta, cat, json.dumps(lista or []), lista is not None))
+
+
+def _cerrar_sesion(cur, numero):
+    cur.execute("DELETE FROM agenda_sesion WHERE numero = %s", (numero,))
+
+
+# ---------------------------------------------------------------- textos
+
+AYUDA = (
+    "📒 *Agenda* (solo tú la ves)\n"
+    "• *1*-*7* o el nombre del bloque: ver tareas abiertas\n"
+    "• *hecho 3* · *curso 3* · *pendiente 3*\n"
+    "• *prio 3* (marca/quita ★) · *nota 3 texto*\n"
+    "• *ver 3* · *borrar 3*\n"
+    "• *+ texto* añade al bloque abierto\n"
+    "  *+ Persona: texto* con persona/cliente\n"
+    "• *buscar palabra* · *hoy* (prioritarios)\n"
+    "• *agenda* resumen · *salir* para volver al bot"
+)
+
+
+def _corta(t, n=90):
+    t = re.sub(r'\s+', ' ', str(t or '')).strip()
+    return t if len(t) <= n else t[:n - 1].rstrip() + '…'
+
+
+def _icono(it):
+    return {'en_curso': '🔵', 'hecho': '✅'}.get(it.get('estado'), '⚪')
+
+
+def _listar(cur, numero, titulo, lista, cat=None, vacio='Nada abierto aquí.', agrupar=True):
+    """Pinta una lista numerada y guarda en la sesión qué id lleva cada número."""
+    lineas = [titulo]
+    ids, grupo_prev, cortado = [], object(), 0
+    for it in lista:
+        g = it.get('grupo') or ''
+        bloque = []
+        if agrupar and g != grupo_prev:
+            bloque.append(f"\n*{g}*" if g else "\n_Sin persona / cliente_")
+            grupo_prev = g
+        n = len(ids) + 1
+        estrella = '★ ' if it.get('prioridad') else ''
+        extra = '' if agrupar or not g else f" — _{_corta(g, 30)}_"
+        bloque.append(f"{n}. {_icono(it)} {estrella}{_corta(it.get('texto'))}{extra}")
+        if sum(len(x) + 1 for x in lineas + bloque) > MAX_CHARS - 120:
+            cortado = len(lista) - len(ids)
+            break
+        lineas += bloque
+        ids.append(it['id'])
+    if not ids:
+        lineas.append(vacio)
+    if cortado:
+        lineas.append(f"\n…y {cortado} más (abre el tablero o usa *buscar*).")
+    lineas.append("\n_hecho N · curso N · nota N … · + nueva · ? ayuda_")
+    _guardar_sesion(cur, numero, cat=cat, lista=ids)
+    return '\n'.join(lineas)
+
+
+def _resumen(cur, numero):
+    items = _vista(cur)
+    abiertos = _abiertos(items)
+    lineas = ["📒 *Agenda — Seguimiento operativo*"]
+    for k, (cat, nombre) in enumerate(CATS, 1):
+        n = len(_abiertos(items, cat))
+        p = sum(1 for i in _abiertos(items, cat) if i.get('prioridad'))
+        lineas.append(f"*{k}*. {nombre}: {n}" + (f" (★{p})" if p else ''))
+    curso = sum(1 for i in abiertos if i.get('estado') == 'en_curso')
+    lineas.append(f"\nAbiertas: {len(abiertos)} · En curso: {curso}")
+    sync = _ultima_sync(cur)
+    pend = len(_cambios_pendientes(cur))
+    if sync:
+        lineas.append(f"_Tablero sincronizado: {sync}_")
+    else:
+        lineas.append("_Aún no se ha sincronizado con el tablero: ábrelo una vez en Claude._")
+    if pend:
+        lineas.append(f"_{pend} cambio(s) tuyos esperando a que se abra el tablero._")
+    lineas.append("\nEscribe el número del bloque, *hoy* para prioritarios, *?* ayuda o *salir*.")
+    _guardar_sesion(cur, numero, lista=[])
+    return '\n'.join(lineas)
+
+
+def _ultima_sync(cur):
+    cur.execute("SELECT valor FROM agenda_meta WHERE clave = 'ultima_sync'")
+    r = cur.fetchone()
+    if not r or not r[0]:
+        return None
+    try:
+        d = datetime.fromisoformat(str(r[0]))
+        if _TZ:
+            d = d.replace(tzinfo=ZoneInfo('UTC')).astimezone(_TZ)
+        return d.strftime('%d/%m %H:%M')
+    except Exception:
+        return None
+
+
+def _detalle(it):
+    lineas = [f"{_icono(it)} *{_corta(it.get('texto'), 400)}*",
+              f"Bloque: {CAT_NOMBRE.get(it.get('cat'), it.get('cat') or '—')}"]
+    if it.get('grupo'):
+        lineas.append(f"Persona / cliente: {it['grupo']}")
+    lineas.append(f"Estado: {ESTADOS.get(it.get('estado'), 'Pendiente')}" + (' · ★ prioritaria' if it.get('prioridad') else ''))
+    if it.get('alta'):
+        lineas.append(f"Desde: {_fecha(it['alta'])}")
+    if it.get('nota'):
+        lineas.append(f"📝 {_corta(it['nota'], 700)}")
+    return '\n'.join(lineas)
+
+
+def _fecha(s):
+    try:
+        return datetime.fromisoformat(str(s)[:10]).strftime('%d/%m/%Y')
+    except Exception:
+        return str(s)
+
+
+# ---------------------------------------------------------------- entrada
+
+def procesar(numero, texto):
+    """Devuelve la respuesta si el mensaje es de la agenda, o None para que siga el bot."""
+    if not es_alberto(numero):
+        return None
+    numero = _limpio(numero)
+    t = _norm(texto)
+    if not t:
+        return None
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        ses = _sesion(cur, numero)
+        if ses is None:
+            if t not in ('agenda', 'mi agenda', 'agenda?'):
+                return None
+            r = _resumen(cur, numero)
+        else:
+            r = _orden(cur, numero, ses, str(texto).strip(), t)
+        conn.commit()
+        return r
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _item_por_num(cur, ses, n):
+    lista = ses.get('lista') or []
+    if not (1 <= n <= len(lista)):
+        return None, ("No tengo la tarea %d en la última lista. Abre un bloque (*1*-*7*) "
+                      "y usa el número que sale delante." % n)
+    iid = lista[n - 1]
+    it = next((i for i in _vista(cur) if i['id'] == iid), None)
+    if not it:
+        return None, "Esa tarea ya no está en el tablero."
+    return it, None
+
+
+def _orden(cur, numero, ses, original, t):
+    if t in ('salir', 'fin', 'cerrar', 'menu', 'menú', 'exit'):
+        _cerrar_sesion(cur, numero)
+        return "👋 Has salido de la agenda. Escribe *agenda* para volver."
+    if t in ('?', 'ayuda', 'help'):
+        _guardar_sesion(cur, numero)
+        return AYUDA
+    if t in ('agenda', 'resumen', 'inicio', '0'):
+        return _resumen(cur, numero)
+
+    # bloque por número o nombre
+    cat = None
+    if re.fullmatch(r'[1-7]', t):
+        cat = CATS[int(t) - 1][0]
+    elif t in _ALIAS_CAT:
+        cat = _ALIAS_CAT[t]
+    if cat:
+        lista = _ordenar(_abiertos(_vista(cur), cat))
+        return _listar(cur, numero, f"📂 *{CAT_NOMBRE[cat]}* — {len(lista)} abiertas", lista, cat=cat)
+
+    if t in ('hoy', 'prioritarios', 'prioritarias', 'prio', '★'):
+        items = _vista(cur)
+        orden = {c: k for k, (c, _) in enumerate(CATS)}
+        lista = sorted([i for i in _abiertos(items) if i.get('prioridad')],
+                       key=lambda i: (orden.get(i.get('cat'), 9), str(i.get('grupo') or ''), str(i.get('texto'))))
+        lista += _ordenar([i for i in _abiertos(items, 'urgente') if not i.get('prioridad')])
+        return _listar(cur, numero, "⭐ *Prioritarios + urgentes*", lista, agrupar=False)
+
+    m = re.fullmatch(r'(?:buscar|busca|b)\s+(.+)', t)
+    if m:
+        q = m.group(1)
+        lista = [i for i in _abiertos(_vista(cur))
+                 if q in _norm(f"{i.get('texto')} {i.get('grupo') or ''} {i.get('nota') or ''}")]
+        return _listar(cur, numero, f"🔎 *{m.group(1)}* — {len(lista)} abiertas", _ordenar(lista),
+                       agrupar=False, vacio='No encuentro nada abierto con eso.')
+
+    # nueva tarea
+    m = re.match(r'^\s*(?:\+|nueva\b|añadir\b|anadir\b)\s*(.+)$', original, re.S | re.I)
+    if m:
+        return _nueva(cur, numero, ses, m.group(1).strip())
+
+    m = re.fullmatch(r'(hecho|hecha|terminado|terminada|ok|curso|en curso|empezar|pendiente|reabrir|'
+                     r'prio|prioridad|ver|borrar|eliminar|nota)\s+(\d{1,3})(?:\s+(.*))?', t, re.S)
+    if m:
+        accion, n = m.group(1), int(m.group(2))
+        it, error = _item_por_num(cur, ses, n)
+        if error:
+            _guardar_sesion(cur, numero)
+            return error
+        if accion == 'ver':
+            _guardar_sesion(cur, numero)
+            return _detalle(it)
+        ahora = _ahora().isoformat(timespec='seconds')
+        if accion in ('borrar', 'eliminar'):
+            _encolar(cur, it['id'], 'borrar', {})
+            _guardar_sesion(cur, numero)
+            return f"🗑️ Borrada: {_corta(it.get('texto'), 120)}"
+        if accion == 'nota':
+            mo = re.match(r'^\s*\S+\s+\d{1,3}\s*[:\-]?\s*(.*)$', original, re.S)
+            nota = (mo.group(1) if mo else '').strip()
+            if not nota:
+                return "Escribe la nota detrás: *nota 3 llamar el lunes*. Para borrarla: *nota 3 -*"
+            if nota == '-':
+                nota = ''
+            elif it.get('nota'):
+                nota = f"{it['nota']}\n{_ahora().strftime('%d/%m')}: {nota}"
+            _encolar(cur, it['id'], 'actualizar', {'nota': nota, 'actualizado': ahora})
+            _guardar_sesion(cur, numero)
+            return f"📝 Nota guardada en: {_corta(it.get('texto'), 120)}"
+        if accion in ('prio', 'prioridad'):
+            nuevo = not it.get('prioridad')
+            _encolar(cur, it['id'], 'actualizar', {'prioridad': nuevo, 'actualizado': ahora})
+            _guardar_sesion(cur, numero)
+            return ('★ Marcada prioritaria: ' if nuevo else '☆ Quitada la prioridad: ') + _corta(it.get('texto'), 120)
+        estado = ('hecho' if accion in ('hecho', 'hecha', 'terminado', 'terminada', 'ok')
+                  else 'en_curso' if accion in ('curso', 'en curso', 'empezar') else 'pendiente')
+        _encolar(cur, it['id'], 'actualizar', {'estado': estado, 'actualizado': ahora})
+        _guardar_sesion(cur, numero)
+        return f"{_icono({'estado': estado})} {ESTADOS[estado]}: {_corta(it.get('texto'), 120)}"
+
+    _guardar_sesion(cur, numero)
+    return "No te he entendido.\n\n" + AYUDA
+
+
+def _nueva(cur, numero, ses, texto):
+    cat = ses.get('cat') or 'urgente'
+    grupo = ''
+    m = re.match(r'^([^:\n]{2,40}):\s*(.+)$', texto, re.S)
+    if m:
+        grupo, texto = m.group(1).strip(), m.group(2).strip()
+        # si el bloque se escribe delante («obras: Muelle: revisar…»)
+        if _norm(grupo) in _ALIAS_CAT:
+            cat = _ALIAS_CAT[_norm(grupo)]
+            grupo = ''
+            m2 = re.match(r'^([^:\n]{2,40}):\s*(.+)$', texto, re.S)
+            if m2:
+                grupo, texto = m2.group(1).strip(), m2.group(2).strip()
+    if not texto:
+        return "Escribe la tarea detrás del +: *+ llamar a Raquel*"
+    items = _vista(cur)
+    datos = {'cat': cat, 'grupo': '', 'texto': texto[:500], 'estado': 'pendiente', 'prioridad': False,
+             'nota': '', 'alta': _ahora().date().isoformat(),
+             'actualizado': _ahora().isoformat(timespec='seconds'), 'origen': 'whatsapp',
+             'n': 1000 if cat == 'urgente' else None}
+    if grupo:
+        existentes = {_norm(i.get('grupo')): i for i in items if i.get('cat') == cat and i.get('grupo')}
+        previo = existentes.get(_norm(grupo))
+        datos['grupo'] = previo['grupo'] if previo else re.sub(r'\s+', ' ', grupo)
+        if previo and previo.get('grupoOrden') is not None:
+            datos['grupoOrden'] = previo['grupoOrden']
+    iid = 'w-' + format(int(time.time() * 1000), 'x') + secrets.token_hex(2)
+    _encolar(cur, iid, 'crear', datos)
+    _guardar_sesion(cur, numero, cat=cat)
+    destino = CAT_NOMBRE[cat] + (f" › {datos['grupo']}" if datos['grupo'] else '')
+    return f"➕ Añadida a *{destino}*: {_corta(texto, 160)}"
+
+
+# ---------------------------------------------------------------- para el tablero (MCP)
+
+CAMPOS = ('cat', 'grupo', 'texto', 'estado', 'prioridad', 'nota', 'alta', 'actualizado',
+          'origen', 'n', 'grupoOrden')
+
+
+def sincronizar(items):
+    """El tablero manda todas sus tareas; sustituyen a la copia."""
+    if not isinstance(items, list):
+        raise ValueError('items debe ser una lista')
+    limpios = {}
+    for it in items:
+        if not isinstance(it, dict) or not it.get('id'):
+            continue
+        iid = str(it['id'])[:80]
+        limpios[iid] = {k: it.get(k) for k in CAMPOS if k in it}
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM agenda_items")
+        for iid, d in limpios.items():
+            cur.execute("INSERT INTO agenda_items (id, datos) VALUES (%s, %s)",
+                        (iid, json.dumps(d, ensure_ascii=False, default=str)))
+        cur.execute("""INSERT INTO agenda_meta (clave, valor) VALUES ('ultima_sync', %s)
+                       ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor""",
+                    (json.dumps(datetime.utcnow().isoformat(timespec='seconds')),))
+        conn.commit()
+        return len(limpios)
+    finally:
+        conn.close()
+
+
+def cambios_pendientes():
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        return [{'id': cid, 'item_id': iid, 'accion': acc, 'datos': datos,
+                 'creado': c.isoformat(timespec='seconds') if c else None}
+                for cid, iid, acc, datos, c in _cambios_pendientes(cur)]
+    finally:
+        conn.close()
+
+
+def marcar_aplicados(ids):
+    ids = [int(i) for i in (ids or [])][:500]
+    if not ids:
+        return 0
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE agenda_cambios SET aplicado_at = NOW() "
+                    "WHERE id = ANY(%s) AND aplicado_at IS NULL", (ids,))
+        n = cur.rowcount
+        conn.commit()
+        return n
+    finally:
+        conn.close()
