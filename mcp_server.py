@@ -25,6 +25,11 @@ Herramientas de pedidos de material (tabla pedidos_bot):
     importar_pedidos(pedidos)          alta de pedidos que vienen de la app (sin duplicar, por origen_id)
     actualizar_pedido(id, ...)         cambia estado, proveedor o nota de un pedido
 
+Agenda de Alberto (tablero «Seguimiento operativo»; por WhatsApp escribiendo «agenda»):
+    agenda_sincronizar(items)          el tablero manda su copia de tareas al bot
+    agenda_cambios_pendientes()        cambios hechos por WhatsApp que el tablero debe aplicar
+    agenda_marcar_aplicados(ids)       el tablero los marca al guardarlos
+
 Protección: cabecera  Authorization: Bearer <MCP_TOKEN>  (o  X-Api-Token, o el token
 en la ruta /mcp/<MCP_TOKEN>). Queda DESACTIVADO (503) sin la variable MCP_TOKEN.
 Las tres herramientas de datos consultan en una transacción de solo lectura.
@@ -38,7 +43,7 @@ from datetime import date, datetime
 from flask import Blueprint, Response, request
 
 PROTOCOL_VERSIONS = ('2025-06-18', '2025-03-26', '2024-11-05')
-SERVER_INFO = {'name': 'partes-instapalma', 'title': 'Bot de partes Instapalma', 'version': '1.2.0'}
+SERVER_INFO = {'name': 'partes-instapalma', 'title': 'Bot de partes Instapalma', 'version': '1.3.0'}
 
 ESTADOS_PEDIDO = ('pendiente_validacion', 'cursado', 'entregado', 'resuelto', 'anulado',
                   'incidencia_registrada', 'incidencia_resuelta')
@@ -47,6 +52,29 @@ MESES = {'enero': 1, 'febrero': 2, 'marzo': 3, 'abril': 4, 'mayo': 5, 'junio': 6
          'septiembre': 9, 'setiembre': 9, 'octubre': 10, 'noviembre': 11, 'diciembre': 12}
 
 TOOLS = [
+    {
+        'name': 'agenda_sincronizar',
+        'title': 'Agenda: copia del tablero',
+        'description': 'El tablero «Seguimiento operativo» manda todas sus tareas (colección items) para que el bot pueda enseñarlas a Alberto por WhatsApp. Sustituye la copia anterior.',
+        'inputSchema': {'type': 'object', 'properties': {
+            'items': {'type': 'array', 'items': {'type': 'object'},
+                      'description': 'Tareas: id, cat, grupo, texto, estado, prioridad, nota, alta, actualizado, n, grupoOrden'}},
+            'required': ['items']},
+    },
+    {
+        'name': 'agenda_cambios_pendientes',
+        'title': 'Agenda: cambios hechos por WhatsApp',
+        'description': 'Cambios que Alberto ha hecho en su agenda por WhatsApp y que el tablero aún no ha aplicado. accion: crear (datos = tarea nueva con item_id como id), actualizar (datos = campos a cambiar) o borrar.',
+        'inputSchema': {'type': 'object', 'properties': {}},
+        'annotations': {'readOnlyHint': True},
+    },
+    {
+        'name': 'agenda_marcar_aplicados',
+        'title': 'Agenda: marcar cambios aplicados',
+        'description': 'El tablero marca como aplicados los cambios de WhatsApp que ya ha guardado.',
+        'inputSchema': {'type': 'object', 'properties': {
+            'ids': {'type': 'array', 'items': {'type': 'integer'}}}, 'required': ['ids']},
+    },
     {
         'name': 'pedidos',
         'title': 'Pedidos de material',
@@ -580,11 +608,32 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
         except Exception as e:
             raise ToolError(f'no se pudo consultar: {e}')
 
+    def t_agenda_sync(args):
+        import agenda_bot as A
+        try:
+            return {'guardadas': A.sincronizar(args.get('items'))}
+        except ValueError as e:
+            raise ToolError(str(e))
+
+    def t_agenda_cambios(_args):
+        import agenda_bot as A
+        r = A.cambios_pendientes()
+        return {'cambios': r, 'total': len(r)}
+
+    def t_agenda_marcar(args):
+        import agenda_bot as A
+        try:
+            return {'marcados': A.marcar_aplicados(args.get('ids'))}
+        except (TypeError, ValueError):
+            raise ToolError('ids debe ser una lista de números')
+
     HANDLERS = {'partes': t_partes, 'resumenes': t_resumenes, 'vehiculos': t_vehiculos,
                 'avisar_operario': t_avisar, 'avisar_responsable': t_responsable,
                 'respuestas_operarios': t_respuestas,
                 'marcar_respuesta_procesada': t_marcar, 'estado_aviso': t_estado,
-                'pedidos': t_pedidos, 'importar_pedidos': t_importar, 'actualizar_pedido': t_actualizar}
+                'pedidos': t_pedidos, 'importar_pedidos': t_importar, 'actualizar_pedido': t_actualizar,
+                'agenda_sincronizar': t_agenda_sync, 'agenda_cambios_pendientes': t_agenda_cambios,
+                'agenda_marcar_aplicados': t_agenda_marcar}
 
     # ---- protocolo ----
     def autorizado(token_ruta=None):
