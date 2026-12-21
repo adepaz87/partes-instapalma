@@ -32,6 +32,11 @@ Agenda de Alberto (tablero «Seguimiento operativo»; por WhatsApp escribiendo �
     agenda_recordatorios()             recordatorios pendientes de enviar a Alberto
     agenda_crear_recordatorio(...)     programa un recordatorio que el bot le enviará
 
+OT por WhatsApp de Alberto («asignar 194 Toño», «ots»):
+    ot_sincronizar(ots, operarios)     la app manda su copia de OT y operarios
+    ot_asignaciones_pendientes()       asignaciones hechas por WhatsApp que la app debe guardar
+    ot_marcar_asignacion(ids)          la app las marca al guardarlas
+
 Protección: cabecera  Authorization: Bearer <MCP_TOKEN>  (o  X-Api-Token, o el token
 en la ruta /mcp/<MCP_TOKEN>). Queda DESACTIVADO (503) sin la variable MCP_TOKEN.
 Las tres herramientas de datos consultan en una transacción de solo lectura.
@@ -45,7 +50,7 @@ from datetime import date, datetime
 from flask import Blueprint, Response, request
 
 PROTOCOL_VERSIONS = ('2025-06-18', '2025-03-26', '2024-11-05')
-SERVER_INFO = {'name': 'partes-instapalma', 'title': 'Bot de partes Instapalma', 'version': '1.3.0'}
+SERVER_INFO = {'name': 'partes-instapalma', 'title': 'Bot de partes Instapalma', 'version': '1.4.0'}
 
 ESTADOS_PEDIDO = ('pendiente_validacion', 'cursado', 'entregado', 'resuelto', 'anulado',
                   'incidencia_registrada', 'incidencia_resuelta')
@@ -54,6 +59,34 @@ MESES = {'enero': 1, 'febrero': 2, 'marzo': 3, 'abril': 4, 'mayo': 5, 'junio': 6
          'septiembre': 9, 'setiembre': 9, 'octubre': 10, 'noviembre': 11, 'diciembre': 12}
 
 TOOLS = [
+    {
+        'name': 'ot_sincronizar',
+        'title': 'OT: copia para asignar por WhatsApp',
+        'description': ('La app de OT manda al bot sus OT (al menos las abiertas: ot, centro, descripcion, prioridad, aviso, '
+                        'empresa, operario, estado) y los operarios con su móvil ({nombre: teléfono}). Sustituye la copia '
+                        'anterior. Con ella Alberto puede asignar por WhatsApp escribiendo «asignar 194 Toño».'),
+        'inputSchema': {'type': 'object', 'properties': {
+            'ots': {'type': 'array', 'items': {'type': 'object'}},
+            'operarios': {'type': 'object', 'description': '{"Toño Guardia": "616233640", ...}'}},
+            'required': ['ots']},
+    },
+    {
+        'name': 'ot_asignaciones_pendientes',
+        'title': 'OT: asignaciones hechas por WhatsApp',
+        'description': ('Asignaciones que Alberto ha hecho por WhatsApp y la app aún no ha aplicado: id, ot, operario, '
+                        'telefono, anterior, creada, operario_avisado y responsable_avisado (si el bot ya avisó por '
+                        'WhatsApp al operario y a Fernando/José Gabriel; si no, los tiene que avisar la app).'),
+        'inputSchema': {'type': 'object', 'properties': {}},
+        'annotations': {'readOnlyHint': True},
+    },
+    {
+        'name': 'ot_marcar_asignacion',
+        'title': 'OT: marcar asignaciones aplicadas',
+        'description': 'La app marca las asignaciones de WhatsApp que ya ha guardado en la OT (ids de ot_asignaciones_pendientes).',
+        'inputSchema': {'type': 'object', 'properties': {
+            'ids': {'type': 'array', 'items': {'type': 'integer'}}, 'resultado': {'type': 'string'}},
+            'required': ['ids']},
+    },
     {
         'name': 'agenda_recordatorios',
         'title': 'Agenda: recordatorios pendientes',
@@ -671,6 +704,28 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
             conn.close()
         return {'id': rid, 'cuando': R.iso_local(cuando), 'texto': texto}
 
+    def t_ot_sync(args):
+        import ot_asignar as OA
+        ots = args.get('ots')
+        if not isinstance(ots, list):
+            raise ToolError('ots debe ser una lista')
+        ops = args.get('operarios')
+        if ops is not None and not isinstance(ops, dict):
+            raise ToolError('operarios debe ser un objeto {nombre: teléfono}')
+        return OA.sincronizar(ots, ops)
+
+    def t_ot_asig(_args):
+        import ot_asignar as OA
+        r = OA.pendientes()
+        return {'asignaciones': r, 'total': len(r)}
+
+    def t_ot_marcar(args):
+        import ot_asignar as OA
+        try:
+            return {'marcadas': OA.marcar(args.get('ids') or [], args.get('resultado') or 'aplicada')}
+        except (TypeError, ValueError):
+            raise ToolError('ids debe ser una lista de números')
+
     HANDLERS = {'partes': t_partes, 'resumenes': t_resumenes, 'vehiculos': t_vehiculos,
                 'avisar_operario': t_avisar, 'avisar_responsable': t_responsable,
                 'respuestas_operarios': t_respuestas,
@@ -678,7 +733,9 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
                 'pedidos': t_pedidos, 'importar_pedidos': t_importar, 'actualizar_pedido': t_actualizar,
                 'agenda_sincronizar': t_agenda_sync, 'agenda_cambios_pendientes': t_agenda_cambios,
                 'agenda_marcar_aplicados': t_agenda_marcar,
-                'agenda_recordatorios': t_agenda_recs, 'agenda_crear_recordatorio': t_agenda_crear_rec}
+                'agenda_recordatorios': t_agenda_recs, 'agenda_crear_recordatorio': t_agenda_crear_rec,
+                'ot_sincronizar': t_ot_sync, 'ot_asignaciones_pendientes': t_ot_asig,
+                'ot_marcar_asignacion': t_ot_marcar}
 
     # ---- protocolo ----
     def autorizado(token_ruta=None):

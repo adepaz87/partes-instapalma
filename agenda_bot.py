@@ -102,6 +102,8 @@ def asegurar_tablas():
             )""")
         import agenda_recordatorios as R
         R.asegurar_tabla(cur)
+        import ot_asignar as OA
+        OA.asegurar_tabla(cur)
         conn.commit()
     finally:
         conn.close()
@@ -190,6 +192,8 @@ AYUDA = (
     "• *buscar palabra* · *hoy* (prioritarios)\n"
     "• *recordatorio 3 mañana 9* · *recuérdame llamar a X el lunes 8:30*\n"
     "• *recordatorios* (ver y *quitar N*)\n"
+    "• *lista*: tus urgentes\n"
+    "• *ots*: OT sin asignar · *asignar 194 Toño*: asigna una OT\n"
     "• *agenda* resumen · *salir* para volver al bot"
 )
 
@@ -327,7 +331,14 @@ def procesar(numero, texto, en_flujo=False):
         cur = conn.cursor()
         ses = _sesion(cur, numero)
         original = str(texto).strip()
-        if ses is None:
+        import ot_asignar as OA
+        r = OA.orden(numero, original, t)          # «asignar 194 Toño» · «ots»
+        if r is not None:
+            conn.commit()
+            return r
+        if t in ('lista', 'lista urgentes', 'urgentes', 'urgente') and (ses is not None or not en_flujo):
+            r = _orden(cur, numero, ses or {}, original, '1')   # abre Urgentes
+        elif ses is None:
             if t in ('agenda', 'mi agenda', 'agenda?'):
                 r = _resumen(cur, numero)
             else:
