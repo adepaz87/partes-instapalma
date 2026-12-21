@@ -158,8 +158,15 @@ def _ficha(cur, ot):
     return dict(r[0]) if r else None
 
 
+def _orden_operarios(ops):
+    return sorted((n for n in ops if _norm(n) != 'prueba'), key=_norm)
+
+
 def _lista_operarios(ops):
-    return ', '.join(sorted(n for n in ops if _norm(n) != 'prueba')) or '(ninguno: abre la app de OT una vez)'
+    nombres = _orden_operarios(ops)
+    if not nombres:
+        return '(ninguno: abre la app de OT una vez)'
+    return '\n' + '\n'.join(f'*{i}*. {n}' for i, n in enumerate(nombres, 1))
 
 
 def orden(numero, original, t):
@@ -178,13 +185,23 @@ def orden(numero, original, t):
         ops = _operarios(cur)
         if not quien:
             conn.commit()
-            return (f"¿A quién asigno la *OT {ot}*? Escribe por ejemplo *asignar {ot} Toño*.\n\n"
-                    f"Operarios: {_lista_operarios(ops)}")
-        encaja = _buscar(ops, quien)
+            f0 = _ficha(cur, ot)
+            que = f"\n{f0.get('centro', '')}: {str(f0.get('descripcion', ''))[:120]}" if f0 else ''
+            return (f"¿A quién asigno la *OT {ot}*?{que}\n\nOperarios:{_lista_operarios(ops)}\n\n"
+                    f"Responde *asignar {ot} 1* (el número) o *asignar {ot} Toño* (el nombre).")
+        nombres = _orden_operarios(ops)
+        if re.fullmatch(r'\d{1,2}', quien):
+            i = int(quien)
+            if not 1 <= i <= len(nombres):
+                conn.commit()
+                return f"No hay operario {i}.\n\nOperarios:{_lista_operarios(ops)}"
+            encaja = [nombres[i - 1]]
+        else:
+            encaja = _buscar(ops, quien)
         if not encaja:
             conn.commit()
-            return (f"No encuentro al operario «{quien}».\n\nOperarios: {_lista_operarios(ops)}\n\n"
-                    f"Escribe *asignar {ot} <nombre>*.")
+            return (f"No encuentro al operario «{quien}».\n\nOperarios:{_lista_operarios(ops)}\n\n"
+                    f"Responde *asignar {ot} <número>* o *asignar {ot} <nombre>*.")
         if len(encaja) > 1:
             conn.commit()
             return f"«{quien}» puede ser {', '.join(encaja)}. Escribe el nombre completo: *asignar {ot} {encaja[0]}*."
@@ -271,6 +288,7 @@ def _sin_asignar():
         conn.commit()
         cur.execute("SELECT datos FROM ot_fichas ORDER BY ot")
         fichas = [dict(r[0]) for r in cur.fetchall()]
+        ops = _operarios(cur)
     finally:
         conn.close()
     libres = [f for f in fichas if f.get('estado') != 'terminada' and not f.get('operario')]
@@ -282,5 +300,6 @@ def _sin_asignar():
     for f in libres[:25]:
         alta = ' · ⚠️ alta' if f.get('prioridad') == 'Alta' else ''
         lineas.append(f"• *{f['ot']}* {f.get('centro', '')}: {str(f.get('descripcion', ''))[:70]}{alta}")
-    lineas.append("\nPara asignar: *asignar N nombre* (p. ej. *asignar %s Toño*)." % libres[0]['ot'])
+    lineas.append(f"\nOperarios:{_lista_operarios(ops)}")
+    lineas.append(f"\nPara asignar: *asignar <OT> <número o nombre>*, p. ej. *asignar {libres[0]['ot']} 1*.")
     return '\n'.join(lineas)
