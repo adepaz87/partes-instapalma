@@ -334,8 +334,119 @@ def entregar_fallidos():
             else:
                 _enviar_uno(cur, rid, iid, texto, item)
             conn.commit()
+        try:
+            _urgentes_si_faltan(cur)
+        except Exception as e:
+            print(f'Urgentes pendientes: {e}', flush=True)
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- urgentes de cada mañana
+
+HORA_URGENTES = 7       # el bot manda la lista de urgentes a partir de esta hora…
+HORA_URGENTES_FIN = 12  # …y no más tarde (si el bot estuvo parado toda la mañana, no se manda)
+
+
+def texto_urgentes(cur):
+    """Lista de urgentes abiertas con los datos del bot (copia del tablero + cambios de WhatsApp)."""
+    lista = A._ordenar(A._abiertos(A._vista(cur), 'urgente'))
+    lineas = [f"☀️ *Buenos días* — 📂 *Urgentes* ({len(lista)} abiertas)"]
+    previo = object()
+    for k, it in enumerate(lista, 1):
+        g = it.get('grupo') or ''
+        if g != previo:
+            lineas.append(f"\n*{g}*" if g else "\n_Sin persona / cliente_")
+            previo = g
+        estrella = '★ ' if it.get('prioridad') else ''
+        lineas.append(f"{k}. {A._icono(it)} {estrella}{A._corta(it.get('texto'))}")
+        if sum(len(x) + 1 for x in lineas) > A.MAX_CHARS - 150:
+            if k < len(lista):
+                lineas.append(f"…y {len(lista) - k} más")
+            break
+    if not lista:
+        lineas.append("No hay urgentes abiertas. 👍")
+    lineas.append("\nEscribe *lista* para gestionarlas (hecho N · borrar N · recordatorio N mañana 9).")
+    return '\n'.join(lineas), len(lista)
+
+
+def _meta_urgentes(cur):
+    cur.execute("SELECT valor FROM agenda_meta WHERE clave = 'urgentes_diario'")
+    r = cur.fetchone()
+    return r[0] if r and isinstance(r[0], dict) else {}
+
+
+def _guardar_meta_urgentes(cur, valor):
+    cur.execute("""INSERT INTO agenda_meta (clave, valor) VALUES ('urgentes_diario', %s)
+                   ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor""",
+                (json.dumps(valor, ensure_ascii=False),))
+
+
+def _mandar_urgentes(cur, plantilla_si_falla):
+    """Manda la lista como texto libre; si la ventana de 24 h está cerrada, un aviso corto con plantilla."""
+    import ot_respuestas as R
+    texto, n = texto_urgentes(cur)
+    origen = os.environ.get('TWILIO_WA_NUMBER', 'whatsapp:+19784402048')
+    msg = R._client().messages.create(from_=origen, to=f'whatsapp:+{A.ALBERTO}', body=texto[:1600])
+    res = {'sid': msg.sid, 'status': str(msg.status), 'n': n}
+    try:
+        time.sleep(4)
+        e = R.estado_envio(msg.sid)
+        res['status'] = e['status']
+        if e.get('ventana_cerrada') or e['status'] in ('failed', 'undelivered'):
+            res['ventana_cerrada'] = True
+    except Exception as e:
+        print(f'Urgentes: no se pudo comprobar {msg.sid}: {e}', flush=True)
+    if res.get('ventana_cerrada') and plantilla_si_falla:
+        corto = (f"tienes {n} urgentes abiertas; escribe lista para verlas" if n
+                 else "no tienes urgentes abiertas")
+        try:
+            res['aviso'] = R._enviar(A.ALBERTO, PLANTILLA, {'1': corto}, corto)
+        except Exception as e:
+            res['aviso'] = {'error': str(e)}
+    return res
+
+
+def enviar_urgentes_diario(forzar=False):
+    """Una vez al día, a partir de las 7:00 (hora de Canarias), manda a Alberto sus urgentes.
+    Si WhatsApp no deja (ventana de 24 h cerrada), la lista completa sale en cuanto Alberto escriba."""
+    now = ahora()
+    if not forzar and not (HORA_URGENTES <= now.hour < HORA_URGENTES_FIN):
+        return None
+    hoy = now.date().isoformat()
+    conn = A._db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT pg_try_advisory_xact_lock(7007)")
+        if not cur.fetchone()[0]:
+            return None
+        if not forzar and _meta_urgentes(cur).get('dia') == hoy:
+            return None
+        _guardar_meta_urgentes(cur, {'dia': hoy, 'entregado': False})
+        conn.commit()          # marcado antes de enviar: nunca dos veces el mismo día
+        res = _mandar_urgentes(cur, plantilla_si_falla=True)
+        _guardar_meta_urgentes(cur, {'dia': hoy, 'entregado': not res.get('ventana_cerrada'),
+                                     'sid': res.get('sid'), 'status': res.get('status')})
+        conn.commit()
+        return res
+    finally:
+        conn.close()
+
+
+def _urgentes_si_faltan(cur):
+    """Alberto ha escrito: si la lista de hoy no le llegó, se la manda ahora."""
+    m = _meta_urgentes(cur)
+    if m.get('dia') != ahora().date().isoformat() or m.get('entregado', True):
+        return
+    cur.execute("SELECT pg_try_advisory_xact_lock(7008)")
+    if not cur.fetchone()[0]:
+        return
+    _guardar_meta_urgentes(cur, dict(m, entregado=True))
+    cur.connection.commit()
+    res = _mandar_urgentes(cur, plantilla_si_falla=False)
+    _guardar_meta_urgentes(cur, dict(m, entregado=not res.get('ventana_cerrada'), sid=res.get('sid'),
+                                     status=res.get('status')))
+    cur.connection.commit()
 
 
 _hilo = None
@@ -357,6 +468,10 @@ def iniciar(intervalo=30):
                 enviar_vencidos()
             except Exception as e:
                 print(f'Recordatorios: {e}', flush=True)
+            try:
+                enviar_urgentes_diario()
+            except Exception as e:
+                print(f'Urgentes diarios: {e}', flush=True)
             time.sleep(intervalo)
     _hilo = threading.Thread(target=bucle, daemon=True, name='recordatorios-agenda')
     _hilo.start()
