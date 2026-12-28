@@ -4,10 +4,11 @@ Firma manual del cliente en un parte de trabajo.
 Al hacer el parte por WhatsApp el operario elige si necesita firma del cliente.
 Si la necesita, al confirmar el parte el bot le manda un enlace único
 (https://<bot>/firma/<token>) que se abre en el móvil: el cliente ve el resumen del
-parte, firma con el dedo y escribe su nombre (y DNI, opcional).
+parte, firma con el dedo y escribe su nombre (y su cargo, opcional).
 
   - La firma se guarda en la tabla partes_firmas (PNG) y sale en el PDF del parte.
-  - El parte se envía igual aunque aún no esté firmado; el PDF dice «pendiente de firma».
+  - El parte se guarda, pero no se envía (ni resumen ni PDF) hasta que el cliente firma;
+    entonces se envía completo, con el PDF ya firmado, a los supervisores y al operario.
   - Si a las 24 h sigue sin firmar, se avisa una vez a los supervisores.
   - Cada enlace vale solo para su parte y deja de admitir firmas cuando ya está firmado.
 """
@@ -40,11 +41,12 @@ def asegurar_tabla(conn):
             creada TIMESTAMP DEFAULT NOW(),
             firmada_at TIMESTAMP,
             nombre TEXT,
-            dni TEXT,
+            cargo TEXT,
             png BYTEA,
             ip TEXT,
             aviso_pendiente_at TIMESTAMP
         )""")
+    cur.execute("ALTER TABLE partes_firmas ADD COLUMN IF NOT EXISTS cargo TEXT")
     conn.commit()
     cur.close()
 
@@ -67,7 +69,7 @@ def para_pdf(conn, parte_id):
     """None si el parte no pide firma; si la pide, dict con estado y (si está) la imagen."""
     try:
         cur = conn.cursor()
-        cur.execute("SELECT firmada_at, nombre, dni, png FROM partes_firmas WHERE parte_id = %s", (parte_id,))
+        cur.execute("SELECT firmada_at, nombre, cargo, png FROM partes_firmas WHERE parte_id = %s", (parte_id,))
         r = cur.fetchone()
         cur.close()
     except Exception:
@@ -81,7 +83,7 @@ def para_pdf(conn, parte_id):
     if not r[0]:
         return {'estado': 'pendiente'}
     return {'estado': 'firmado', 'fecha': r[0].strftime('%d/%m/%Y %H:%M'), 'nombre': r[1] or '',
-            'dni': r[2] or '', 'png': bytes(r[3]) if r[3] else None}
+            'cargo': r[2] or '', 'png': bytes(r[3]) if r[3] else None}
 
 
 def resumen_json(conn, ids):
@@ -90,7 +92,7 @@ def resumen_json(conn, ids):
         return {}
     try:
         cur = conn.cursor()
-        cur.execute("SELECT parte_id, token, firmada_at, nombre, dni FROM partes_firmas WHERE parte_id = ANY(%s)",
+        cur.execute("SELECT parte_id, token, firmada_at, nombre, cargo FROM partes_firmas WHERE parte_id = ANY(%s)",
                     (list(ids),))
         filas = cur.fetchall()
         cur.close()
@@ -101,9 +103,9 @@ def resumen_json(conn, ids):
             pass
         return {}
     out = {}
-    for pid, token, at, nombre, dni in filas:
+    for pid, token, at, nombre, cargo in filas:
         out[pid] = {'firma_estado': 'firmado' if at else 'pendiente',
-                    'firma_nombre': nombre or None, 'firma_dni': dni or None,
+                    'firma_nombre': nombre or None, 'firma_cargo': cargo or None,
                     'firma_fecha': at.strftime('%d/%m/%Y %H:%M') if at else None,
                     'firma_url': f"{_bot_url()}/firma/{token}/imagen.png" if at else None}
     return out
@@ -133,7 +135,7 @@ def flowable_pdf(info, ancho_cm=17):
     k = min(max_w / w, max_h / h)
     img = RLImage(io.BytesIO(info['png']), width=w * k, height=h * k)
     datos = (f"<b>Firmado por:</b> {html.escape(info.get('nombre') or '')}<br/>"
-             + (f"<b>DNI:</b> {html.escape(info['dni'])}<br/>" if info.get('dni') else '')
+             + (f"<b>Cargo:</b> {html.escape(info['cargo'])}<br/>" if info.get('cargo') else '')
              + f"<b>Fecha y hora:</b> {html.escape(info.get('fecha') or '')}")
     t = Table([['FIRMA DEL CLIENTE', ''], [img, Paragraph(datos, est)]],
               colWidths=[9 * cm, (ancho_cm - 9) * cm])
@@ -187,7 +189,7 @@ function chk(){btn.disabled=!(hay&&nom.value.trim().length>=2)}nom.addEventListe
 document.getElementById('borrar').onclick=()=>{x.clearRect(0,0,c.width,c.height);hay=false;chk()};
 btn.onclick=async()=>{btn.disabled=true;err.textContent='Enviando…';
 try{const r=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({nombre:nom.value.trim(),dni:document.getElementById('dni').value.trim(),firma:c.toDataURL('image/png')})});
+body:JSON.stringify({nombre:nom.value.trim(),cargo:document.getElementById('cargo').value.trim(),firma:c.toDataURL('image/png')})});
 const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){document.querySelector('.wrap').innerHTML='<div class="ok">✅ Firma guardada. ¡Gracias!<br><br>Ya puedes devolver el móvil al operario.</div>';return}
 err.textContent=j.error||'No se ha podido guardar. Inténtalo otra vez.'}catch(e){err.textContent='Sin conexión. Inténtalo otra vez.'}
 chk()};
@@ -198,7 +200,9 @@ def _h(v):
     return html.escape(str(v if v not in (None, '') else '—'))
 
 
-def crear_bp(get_db, notify_supervisors=None, nombre_operario=None, texto_devolucion_material=None):
+def crear_bp(get_db, notify_supervisors=None, nombre_operario=None, texto_devolucion_material=None,
+             al_firmar=None):
+    """al_firmar(parte_id, nombre, cargo): se llama al firmar (envía el parte completo con el PDF)."""
     bp = Blueprint('firma_cliente', __name__)
 
     def _buscar(token):
@@ -239,7 +243,7 @@ def crear_bp(get_db, notify_supervisors=None, nombre_operario=None, texto_devolu
             '<canvas id="pad"></canvas><div class="hint">Firme con el dedo dentro del recuadro.</div>'
             '<label for="nombre">Nombre y apellidos de quien firma</label>'
             '<input id="nombre" autocomplete="name" maxlength="120">'
-            '<label for="dni">DNI (opcional)</label><input id="dni" maxlength="20">'
+            '<label for="cargo">Cargo (opcional)</label><input id="cargo" maxlength="80" placeholder="Ej.: encargado, jefe de tienda">'
             '<div class="row"><button class="sec" id="borrar" type="button">Borrar</button>'
             '<button class="pri" id="enviar" type="button" disabled>Firmar</button></div>'
             '<div class="err" id="err"></div>'
@@ -260,7 +264,7 @@ def crear_bp(get_db, notify_supervisors=None, nombre_operario=None, texto_devolu
                 return {'ok': False, 'error': 'Este parte ya está firmado.'}, 409
             d = request.get_json(silent=True) or {}
             nombre = re.sub(r'\s+', ' ', str(d.get('nombre') or '')).strip()[:120]
-            dni = re.sub(r'\s+', '', str(d.get('dni') or '')).upper()[:20]
+            cargo = re.sub(r'\s+', ' ', str(d.get('cargo') or '')).strip()[:80]
             m = re.fullmatch(r'data:image/png;base64,([A-Za-z0-9+/=]+)', str(d.get('firma') or ''))
             if len(nombre) < 2:
                 return {'ok': False, 'error': 'Escriba el nombre de quien firma.'}, 400
@@ -272,9 +276,9 @@ def crear_bp(get_db, notify_supervisors=None, nombre_operario=None, texto_devolu
             ip = (request.headers.get('X-Forwarded-For') or request.remote_addr or '').split(',')[0].strip()[:64]
             cur = conn.cursor()
             cur.execute("""UPDATE partes_firmas SET firmada_at = (NOW() AT TIME ZONE 'Atlantic/Canary'),
-                                  nombre = %s, dni = %s, png = %s, ip = %s
+                                  nombre = %s, cargo = %s, png = %s, ip = %s
                            WHERE token = %s AND firmada_at IS NULL""",
-                        (nombre, dni or None, png, ip, token))
+                        (nombre, cargo or None, png, ip, token))
             hecho = cur.rowcount
             conn.commit()
             cur.close()
@@ -282,10 +286,12 @@ def crear_bp(get_db, notify_supervisors=None, nombre_operario=None, texto_devolu
                 return {'ok': False, 'error': 'Este parte ya está firmado.'}, 409
         finally:
             conn.close()
-        if notify_supervisors:
+        if al_firmar:
+            threading.Thread(target=_llamar, args=(al_firmar, pid, nombre, cargo), daemon=True).start()
+        elif notify_supervisors:
             fecha, cliente, obra = r[3], r[4], r[5]
             texto = (f"✍️ *Parte firmado por el cliente*\n📅 {fecha} · 🏢 {cliente} · 🔨 {obra}\n"
-                     f"Firmado por: {nombre}{' (DNI ' + dni + ')' if dni else ''}")
+                     f"Firmado por: {nombre}{' (' + cargo + ')' if cargo else ''}")
             threading.Thread(target=_avisar, args=(notify_supervisors, texto,
                                                    f"{_bot_url()}/partes/{pid}/pdf.pdf"), daemon=True).start()
         return {'ok': True}
@@ -300,6 +306,13 @@ def crear_bp(get_db, notify_supervisors=None, nombre_operario=None, texto_devolu
         return Response(bytes(r[11]), mimetype='image/png', headers={'Cache-Control': 'private, max-age=3600'})
 
     return bp
+
+
+def _llamar(fn, *args):
+    try:
+        fn(*args)
+    except Exception as e:
+        print(f'Firma: no se pudo enviar el parte firmado: {e}', flush=True)
 
 
 def _avisar(notify, texto, media_url=None):
@@ -329,7 +342,7 @@ def avisar_pendientes(get_db, notify_supervisors, horas=HORAS_AVISO_PENDIENTE):
         conn.close()
     for pid, token, fecha, cliente, obra in filas:
         _avisar(notify_supervisors,
-                f"⏳ *Parte sin firmar por el cliente*\n📅 {fecha} · 🏢 {cliente} · 🔨 {obra}\n"
+                f"⏳ *Parte sin firmar por el cliente* (aún no enviado)\n📅 {fecha} · 🏢 {cliente} · 🔨 {obra}\n"
                 f"Enlace para firmar: {_bot_url()}/firma/{token}")
     return len(filas)
 
