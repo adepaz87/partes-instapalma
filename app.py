@@ -1579,7 +1579,7 @@ def finalizar_parte(numero, datos):
     borrar_estado(numero)
 
 
-def enviar_parte_firmado(parte_id, nombre_firma='', dni_firma=''):
+def enviar_parte_firmado(parte_id, nombre_firma='', cargo_firma=''):
     """Cuando el cliente firma: envía el parte completo con el PDF ya firmado."""
     r = get_parte_by_id(parte_id)
     if not r:
@@ -1590,7 +1590,7 @@ def enviar_parte_firmado(parte_id, nombre_firma='', dni_firma=''):
         'devolucion_almacen': r[9] or 'Ninguno', 'descripcion': r[10] or '-', 'terminado': r[11] or '',
         'tiempo_restante': r[12] or '', 'verificaciones_finalizacion': r[14] or '{}',
     }
-    firma = f"✍️ Firmado por el cliente: {nombre_firma}{' (DNI ' + dni_firma + ')' if dni_firma else ''}"
+    firma = f"✍️ Firmado por el cliente: {nombre_firma}{' (' + cargo_firma + ')' if cargo_firma else ''}"
     _enviar_parte(r[3] or '', datos, parte_id, linea_firma=firma)
 
 
