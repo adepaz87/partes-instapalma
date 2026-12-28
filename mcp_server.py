@@ -50,7 +50,7 @@ from datetime import date, datetime
 from flask import Blueprint, Response, request
 
 PROTOCOL_VERSIONS = ('2025-06-18', '2025-03-26', '2024-11-05')
-SERVER_INFO = {'name': 'partes-instapalma', 'title': 'Bot de partes Instapalma', 'version': '1.4.0'}
+SERVER_INFO = {'name': 'partes-instapalma', 'title': 'Bot de partes Instapalma', 'version': '1.5.0'}
 
 ESTADOS_PEDIDO = ('pendiente_validacion', 'cursado', 'entregado', 'resuelto', 'anulado',
                   'incidencia_registrada', 'incidencia_resuelta')
@@ -305,6 +305,27 @@ TOOLS = [
         'inputSchema': {'type': 'object', 'properties': {'sid': {'type': 'string'}}, 'required': ['sid'],
                         'additionalProperties': False},
         'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': True},
+    },
+    {
+        'name': 'twilio_estado',
+        'title': 'Estado de los números de Twilio',
+        'description': ('Solo lectura: cuenta de Twilio, números, remitentes de WhatsApp (estado, webhook, calidad) '
+                       'y mensajes enviados/recibidos de cada uno en los últimos días, con sus errores. '
+                       'No cambia nada ni devuelve credenciales.'),
+        'inputSchema': {'type': 'object', 'properties': {'dias': {'type': 'integer', 'minimum': 1, 'maximum': 30}},
+                        'additionalProperties': False},
+        'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': True},
+    },
+    {
+        'name': 'twilio_prueba',
+        'title': 'WhatsApp de prueba desde otro número',
+        'description': ('Envía UN WhatsApp de prueba desde el número de Twilio indicado (p. ej. +15554087014) '
+                       'solo a Alberto, para comprobar que ese número funciona. No cambia el número del bot.'),
+        'inputSchema': {'type': 'object', 'properties': {
+            'origen': {'type': 'string', 'description': 'Número remitente de WhatsApp en Twilio, p. ej. +15554087014'},
+            'texto': {'type': 'string', 'description': 'Opcional: texto del mensaje (máx. 500)'}},
+            'required': ['origen'], 'additionalProperties': False},
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': True},
     },
     {
         'name': 'vehiculos',
@@ -726,7 +747,24 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
         except (TypeError, ValueError):
             raise ToolError('ids debe ser una lista de números')
 
-    HANDLERS = {'partes': t_partes, 'resumenes': t_resumenes, 'vehiculos': t_vehiculos,
+    def t_tw_estado(args):
+        import twilio_prueba as TP
+        try:
+            return TP.estado(int(args.get('dias') or 7))
+        except Exception as e:
+            raise ToolError(f'no se pudo consultar Twilio: {str(e)[:200]}')
+
+    def t_tw_prueba(args):
+        import twilio_prueba as TP
+        try:
+            return TP.prueba(args.get('origen'), args.get('texto'))
+        except ValueError as e:
+            raise ToolError(str(e))
+        except Exception as e:
+            raise ToolError(f'Twilio no aceptó el envío: {str(e)[:300]}')
+
+    HANDLERS = {'twilio_estado': t_tw_estado, 'twilio_prueba': t_tw_prueba,
+                'partes': t_partes, 'resumenes': t_resumenes, 'vehiculos': t_vehiculos,
                 'avisar_operario': t_avisar, 'avisar_responsable': t_responsable,
                 'respuestas_operarios': t_respuestas,
                 'marcar_respuesta_procesada': t_marcar, 'estado_aviso': t_estado,
