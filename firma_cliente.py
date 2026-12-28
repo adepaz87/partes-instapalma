@@ -7,7 +7,8 @@ Si la necesita, al confirmar el parte el bot le manda un enlace único
 parte, firma con el dedo y escribe su nombre (y DNI, opcional).
 
   - La firma se guarda en la tabla partes_firmas (PNG) y sale en el PDF del parte.
-  - El parte se envía igual aunque aún no esté firmado; el PDF dice «pendiente de firma».
+  - El parte se guarda, pero no se envía (ni resumen ni PDF) hasta que el cliente firma;
+    entonces se envía completo, con el PDF ya firmado, a los supervisores y al operario.
   - Si a las 24 h sigue sin firmar, se avisa una vez a los supervisores.
   - Cada enlace vale solo para su parte y deja de admitir firmas cuando ya está firmado.
 """
@@ -198,7 +199,9 @@ def _h(v):
     return html.escape(str(v if v not in (None, '') else '—'))
 
 
-def crear_bp(get_db, notify_supervisors=None, nombre_operario=None, texto_devolucion_material=None):
+def crear_bp(get_db, notify_supervisors=None, nombre_operario=None, texto_devolucion_material=None,
+             al_firmar=None):
+    """al_firmar(parte_id, nombre, dni): se llama al firmar (envía el parte completo con el PDF)."""
     bp = Blueprint('firma_cliente', __name__)
 
     def _buscar(token):
@@ -282,7 +285,9 @@ def crear_bp(get_db, notify_supervisors=None, nombre_operario=None, texto_devolu
                 return {'ok': False, 'error': 'Este parte ya está firmado.'}, 409
         finally:
             conn.close()
-        if notify_supervisors:
+        if al_firmar:
+            threading.Thread(target=_llamar, args=(al_firmar, pid, nombre, dni), daemon=True).start()
+        elif notify_supervisors:
             fecha, cliente, obra = r[3], r[4], r[5]
             texto = (f"✍️ *Parte firmado por el cliente*\n📅 {fecha} · 🏢 {cliente} · 🔨 {obra}\n"
                      f"Firmado por: {nombre}{' (DNI ' + dni + ')' if dni else ''}")
@@ -300,6 +305,13 @@ def crear_bp(get_db, notify_supervisors=None, nombre_operario=None, texto_devolu
         return Response(bytes(r[11]), mimetype='image/png', headers={'Cache-Control': 'private, max-age=3600'})
 
     return bp
+
+
+def _llamar(fn, *args):
+    try:
+        fn(*args)
+    except Exception as e:
+        print(f'Firma: no se pudo enviar el parte firmado: {e}', flush=True)
 
 
 def _avisar(notify, texto, media_url=None):
@@ -329,7 +341,7 @@ def avisar_pendientes(get_db, notify_supervisors, horas=HORAS_AVISO_PENDIENTE):
         conn.close()
     for pid, token, fecha, cliente, obra in filas:
         _avisar(notify_supervisors,
-                f"⏳ *Parte sin firmar por el cliente*\n📅 {fecha} · 🏢 {cliente} · 🔨 {obra}\n"
+                f"⏳ *Parte sin firmar por el cliente* (aún no enviado)\n📅 {fecha} · 🏢 {cliente} · 🔨 {obra}\n"
                 f"Enlace para firmar: {_bot_url()}/firma/{token}")
     return len(filas)
 

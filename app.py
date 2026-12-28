@@ -1546,6 +1546,55 @@ def generar_resumen(datos):
     )
 
 def finalizar_parte(numero, datos):
+    # Partes que el operario marca con firma del cliente: se guardan, pero no se
+    # envían (ni resumen ni PDF) hasta que el cliente firma; solo va el enlace.
+    if datos.get('firma_cliente') == 'Sí':
+        parte_id = guardar_parte(datos, numero)
+        if parte_id:
+            try:
+                import firma_cliente as _firma
+                _conn_f = get_db()
+                try:
+                    _url_firma = _firma.crear(_conn_f, parte_id)
+                finally:
+                    _conn_f.close()
+                operario_wa = f"whatsapp:{numero}" if not numero.startswith("whatsapp:") else numero
+                enviar_whatsapp(operario_wa,
+                                "📝 *Parte guardado — pendiente de firma del cliente*\n"
+                                "No se enviará hasta que el cliente firme.\n\n"
+                                f"✍️ Abre este enlace y pásale el móvil al cliente:\n{_url_firma}\n\n"
+                                "_Cuando firme, te llegará el PDF ya firmado._")
+                borrar_estado(numero)
+                return
+            except Exception as _e_firma:
+                print(f"Error creando enlace de firma del parte {parte_id}: {_e_firma}", flush=True)
+        # Si no se pudo guardar o crear el enlace, se envía como siempre para no perder el parte.
+        _enviar_parte(numero, datos, parte_id)
+        borrar_estado(numero)
+        return
+
+    # Guardar en base de datos y obtener el ID para la URL del PDF
+    parte_id = guardar_parte(datos, numero)
+    _enviar_parte(numero, datos, parte_id)
+    borrar_estado(numero)
+
+
+def enviar_parte_firmado(parte_id, nombre_firma='', dni_firma=''):
+    """Cuando el cliente firma: envía el parte completo con el PDF ya firmado."""
+    r = get_parte_by_id(parte_id)
+    if not r:
+        return
+    datos = {
+        'numero_parte': r[1], 'fecha': r[2], 'cliente': r[4] or '', 'obra': r[5] or '',
+        'operarios': r[6] or 'Ninguno', 'albaranes': r[7] or 'Ninguno', 'material_stock': r[8] or 'Ninguno',
+        'devolucion_almacen': r[9] or 'Ninguno', 'descripcion': r[10] or '-', 'terminado': r[11] or '',
+        'tiempo_restante': r[12] or '', 'verificaciones_finalizacion': r[14] or '{}',
+    }
+    firma = f"✍️ Firmado por el cliente: {nombre_firma}{' (DNI ' + dni_firma + ')' if dni_firma else ''}"
+    _enviar_parte(r[3] or '', datos, parte_id, linea_firma=firma)
+
+
+def _enviar_parte(numero, datos, parte_id, linea_firma=''):
     ops  = datos.get('operarios', 'Ninguno')
     albs = datos.get('albaranes', 'Ninguno')
     mat  = datos.get('material_stock', 'Ninguno')
@@ -1571,12 +1620,10 @@ def finalizar_parte(numero, datos):
         f"📝 {desc}\n"
         f"🏁 Terminado: {linea_term}\n"
         f"{bloque_cierre}"
+        f"{linea_firma + chr(10) if linea_firma else ''}"
         f"━━━━━━━━━━━━━━━━━━━━"
     )
     notify_supervisors(msg_supervisor)
-
-    # Guardar en base de datos y obtener el ID para la URL del PDF
-    parte_id = guardar_parte(datos, numero)
 
     # Enviar PDF a tu WhatsApp y al operario
     BOT_URL = os.environ.get('RAILWAY_PUBLIC_DOMAIN', 'bot-production-66b8.up.railway.app')
@@ -1593,27 +1640,15 @@ def finalizar_parte(numero, datos):
             f"🏢 {_clean(datos['cliente'])} | 🔨 {_clean(datos['obra'])}\n"
             f"🏁 {linea_term}"
         )
+        if linea_firma:
+            caption += "\n✍️ Firmado por el cliente"
         notify_supervisors(caption, media_url=pdf_url)
-        operario_wa = f"whatsapp:{numero}" if not numero.startswith("whatsapp:") else numero
-        enviar_whatsapp(operario_wa,
-                        f"✅ *Parte confirmado*\nAquí tienes tu copia en PDF:",
-                        media_url=pdf_url)
-        if datos.get('firma_cliente') == 'Sí':
-            try:
-                import firma_cliente as _firma
-                _conn_f = get_db()
-                try:
-                    _url_firma = _firma.crear(_conn_f, parte_id)
-                finally:
-                    _conn_f.close()
-                enviar_whatsapp(operario_wa,
-                                "✍️ *Firma del cliente*\n"
-                                f"Abre este enlace y pásale el móvil al cliente para que firme:\n{_url_firma}\n\n"
-                                "_Cuando firme, la firma se añade sola al PDF del parte._")
-            except Exception as _e_firma:
-                print(f"Error creando enlace de firma del parte {parte_id}: {_e_firma}", flush=True)
-
-    borrar_estado(numero)
+        if numero:
+            operario_wa = f"whatsapp:{numero}" if not numero.startswith("whatsapp:") else numero
+            enviar_whatsapp(operario_wa,
+                            ("✅ *Parte firmado por el cliente y enviado*\nAquí tienes tu copia en PDF:"
+                             if linea_firma else "✅ *Parte confirmado*\nAquí tienes tu copia en PDF:"),
+                            media_url=pdf_url)
 
 
 MENSAJES_VEHICULO         = ['vehiculo', 'vehículo', 'coche', 'camion', 'camión', 'furgoneta', 'mantenimiento vehiculo']
@@ -5177,8 +5212,13 @@ def listar_partes():
             cur = conn.cursor()
             cur.execute("SELECT id, numero_parte, fecha, operario, cliente, obra, operarios, albaranes, material_stock, devolucion_almacen, descripcion, terminado, tiempo_restante, created_at, verificaciones_finalizacion FROM partes ORDER BY TO_DATE(fecha, 'DD/MM/YYYY') DESC, created_at DESC LIMIT 200")
             rows = cur.fetchall()
+            try:
+                import firma_cliente as _firma
+                _firmas = _firma.resumen_json(conn, [r[0] for r in rows])
+            except Exception:
+                _firmas = {}
             cur.close(); conn.close()
-            partes = [{'id':r[0],'numero_parte':r[1],'fecha':r[2],'operario':r[3],'cliente':r[4],'obra':r[5],'operarios':r[6],'albaranes':r[7],'material_stock':r[8],'devolucion_almacen':r[9],'devolucion_almacen_obra':r[5] if texto_devolucion_material({'devolucion_almacen':r[9],'obra':r[5]}) != 'Ninguno' else None,'descripcion':r[10],'terminado':r[11],'tiempo_restante':r[12],'created_at':str(r[13]),'verificaciones_finalizacion':r[14]} for r in rows]
+            partes = [{**_firmas.get(r[0], {}), 'id':r[0],'numero_parte':r[1],'fecha':r[2],'operario':r[3],'cliente':r[4],'obra':r[5],'operarios':r[6],'albaranes':r[7],'material_stock':r[8],'devolucion_almacen':r[9],'devolucion_almacen_obra':r[5] if texto_devolucion_material({'devolucion_almacen':r[9],'obra':r[5]}) != 'Ninguno' else None,'descripcion':r[10],'terminado':r[11],'tiempo_restante':r[12],'created_at':str(r[13]),'verificaciones_finalizacion':r[14]} for r in rows]
             return {'partes': partes, 'total': len(partes)}, 200
         except Exception as e:
             return {'error': str(e)}, 500
@@ -8891,7 +8931,8 @@ except Exception as _e_agenda_recs:
 # ── Firma manual del cliente en los partes que el operario marca (enlace /firma/<token>) ──
 try:
     import firma_cliente as _firma_cliente
-    app.register_blueprint(_firma_cliente.crear_bp(get_db, notify_supervisors, nombre_operario))
+    app.register_blueprint(_firma_cliente.crear_bp(get_db, notify_supervisors, nombre_operario,
+                                                   al_firmar=enviar_parte_firmado))
     _firma_cliente.iniciar(get_db, notify_supervisors)
 except Exception as _e_firma_ini:
     print(f'Error iniciando la firma del cliente: {_e_firma_ini}', flush=True)
