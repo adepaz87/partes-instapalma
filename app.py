@@ -1262,6 +1262,14 @@ def generar_pdf(datos):
     ]))
     elements.append(t_estado)
 
+    if datos.get('_firma'):
+        try:
+            import firma_cliente as _firma
+            elements.append(Spacer(1, 0.4*cm))
+            elements.append(_firma.flowable_pdf(datos['_firma']))
+        except Exception as _e_firma_pdf:
+            print(f"Error añadiendo la firma al PDF: {_e_firma_pdf}", flush=True)
+
     elements.append(Spacer(1, 1*cm))
     elements.append(HRFlowable(width="100%", thickness=0.5, color=colors.lightgrey))
     elements.append(Paragraph(
@@ -1494,6 +1502,13 @@ def enviar_whatsapp(destino, mensaje, media_url=None):
             else:
                 print(f"Error WA definitivo: {e}", flush=True)
 
+PREGUNTA_FIRMA_CLIENTE = (
+    "✍️ ¿Este parte necesita *firma del cliente*?\n\n"
+    "Responde *SÍ* o *NO*.\n"
+    "_Si dices SÍ, al enviar el parte te mando un enlace para que el cliente firme en tu móvil._"
+)
+
+
 def generar_resumen(datos):
     # WhatsApp limita el cuerpo de cada mensaje a 1600 caracteres. La vista
     # previa se compacta para que el bot siempre pueda continuar; el PDF y el
@@ -1511,6 +1526,7 @@ def generar_resumen(datos):
     linea_term = f"✅ Sí" if normalizar(term) in ['si','sí'] else f"🔄 No — {trem}" if trem else f"🔄 No"
     cierre = texto_verificaciones_cierre(datos)
     bloque_cierre = f"🧾 *Comprobaciones finales:*\n{cierre}\n" if cierre else ''
+    linea_firma = f"✍️ Firma del cliente: {datos['firma_cliente']}\n" if datos.get('firma_cliente') else ''
     return (
         f"📋 *RESUMEN DEL PARTE*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -1524,6 +1540,7 @@ def generar_resumen(datos):
         f"📝 Descripción: {desc}\n"
         f"🏁 Terminado: {linea_term}\n"
         f"{bloque_cierre}"
+        f"{linea_firma}"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"¿Es correcto? Responde *SÍ* para enviar o *NO* para cancelar."
     )
@@ -1581,6 +1598,20 @@ def finalizar_parte(numero, datos):
         enviar_whatsapp(operario_wa,
                         f"✅ *Parte confirmado*\nAquí tienes tu copia en PDF:",
                         media_url=pdf_url)
+        if datos.get('firma_cliente') == 'Sí':
+            try:
+                import firma_cliente as _firma
+                _conn_f = get_db()
+                try:
+                    _url_firma = _firma.crear(_conn_f, parte_id)
+                finally:
+                    _conn_f.close()
+                enviar_whatsapp(operario_wa,
+                                "✍️ *Firma del cliente*\n"
+                                f"Abre este enlace y pásale el móvil al cliente para que firme:\n{_url_firma}\n\n"
+                                "_Cuando firme, la firma se añade sola al PDF del parte._")
+            except Exception as _e_firma:
+                print(f"Error creando enlace de firma del parte {parte_id}: {_e_firma}", flush=True)
 
     borrar_estado(numero)
 
@@ -3734,14 +3765,24 @@ def webhook():
                 "Responde *SÍ* o *NO*."
             )
         else:
-            set_paso(numero, 'confirmar')
-            estado_actual = get_estado(numero) or {}
-            datos_actualizados = estado_actual.get('datos', datos)
+            set_paso(numero, 'firma_cliente')
             prefijo_aviso = f"{aviso}\n\n" if aviso else ''
-            msg.body(prefijo_aviso + generar_resumen(datos_actualizados))
+            msg.body(prefijo_aviso + PREGUNTA_FIRMA_CLIENTE)
 
     elif paso == 'tiempo_restante':
         set_dato(numero, 'tiempo_restante', incoming_msg)
+        set_paso(numero, 'firma_cliente')
+        msg.body(PREGUNTA_FIRMA_CLIENTE)
+
+    elif paso == 'firma_cliente':
+        _r_firma = normalizar(incoming_msg)
+        if _r_firma in ('si', 'sí', 's', 'yes'):
+            set_dato(numero, 'firma_cliente', 'Sí')
+        elif _r_firma in ('no', 'n'):
+            set_dato(numero, 'firma_cliente', 'No')
+        else:
+            msg.body("Responde *SÍ* si el cliente tiene que firmar el parte o *NO* si no hace falta.")
+            return str(resp) if not use_meta else ('OK', 200)
         set_paso(numero, 'confirmar')
         msg.body(generar_resumen(get_estado(numero)['datos']))
 
@@ -5275,6 +5316,15 @@ def descargar_pdf(parte_id):
         'descripcion': r[10] or '', 'terminado': r[11] or '', 'tiempo_restante': r[12] or '',
         'verificaciones_finalizacion': r[14] or '{}'
     }
+    try:
+        import firma_cliente as _firma
+        _conn_f = get_db()
+        try:
+            datos['_firma'] = _firma.para_pdf(_conn_f, parte_id)
+        finally:
+            _conn_f.close()
+    except Exception as _e_firma:
+        print(f"Error leyendo la firma del parte {parte_id}: {_e_firma}", flush=True)
     pdf_bytes = generar_pdf(datos)
     fecha_pdf2 = (r[2] or '').replace('/', '-').replace(' ', '')
     obra_pdf2 = limpiar_nombre_archivo(r[5] or 'obra')
@@ -8837,3 +8887,11 @@ try:
     _agenda_recs.iniciar()
 except Exception as _e_agenda_recs:
     print(f'Error iniciando los recordatorios de la agenda: {_e_agenda_recs}', flush=True)
+
+# ── Firma manual del cliente en los partes que el operario marca (enlace /firma/<token>) ──
+try:
+    import firma_cliente as _firma_cliente
+    app.register_blueprint(_firma_cliente.crear_bp(get_db, notify_supervisors, nombre_operario))
+    _firma_cliente.iniciar(get_db, notify_supervisors)
+except Exception as _e_firma_ini:
+    print(f'Error iniciando la firma del cliente: {_e_firma_ini}', flush=True)
