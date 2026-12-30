@@ -366,7 +366,7 @@ def texto_urgentes(cur):
             break
     if not lista:
         lineas.append("No hay urgentes abiertas. 👍")
-    lineas.append("\nEscribe *lista* para gestionarlas (hecho N · borrar N · recordatorio N mañana 9).")
+    lineas.append("\nPara gestionarlas escribe *lista* al bot de partes (+1 978 440 2048): hecho N · borrar N · recordatorio N mañana 9.")
     return '\n'.join(lineas), len(lista)
 
 
@@ -382,11 +382,16 @@ def _guardar_meta_urgentes(cur, valor):
                 (json.dumps(valor, ensure_ascii=False),))
 
 
+# El aviso con plantilla saldría por el número del bot: desactivado (por el bot solo van mensajes de funcionamiento).
+AVISO_PLANTILLA_URGENTES = False
+
+
 def _mandar_urgentes(cur, plantilla_si_falla):
     """Manda la lista como texto libre; si la ventana de 24 h está cerrada, un aviso corto con plantilla."""
     import ot_respuestas as R
     texto, n = texto_urgentes(cur)
-    origen = os.environ.get('TWILIO_WA_NUMBER', 'whatsapp:+19784402048')
+    # Los informes (y esta lista) salen por el número de informes, no por el del bot (Alberto, 30/12/2026).
+    origen = os.environ.get('INFORMES_WA_NUMBER', 'whatsapp:+15554087014')
     msg = R._client().messages.create(from_=origen, to=f'whatsapp:+{A.ALBERTO}', body=texto[:1600])
     res = {'sid': msg.sid, 'status': str(msg.status), 'n': n}
     try:
@@ -397,7 +402,7 @@ def _mandar_urgentes(cur, plantilla_si_falla):
             res['ventana_cerrada'] = True
     except Exception as e:
         print(f'Urgentes: no se pudo comprobar {msg.sid}: {e}', flush=True)
-    if res.get('ventana_cerrada') and plantilla_si_falla:
+    if res.get('ventana_cerrada') and plantilla_si_falla and AVISO_PLANTILLA_URGENTES:
         corto = (f"tienes {n} urgentes abiertas; escribe lista para verlas" if n
                  else "no tienes urgentes abiertas")
         try:
