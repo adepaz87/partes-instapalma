@@ -272,8 +272,40 @@ def _texto_aviso(texto, item):
 
 
 def _enviar(texto_libre, texto_corto):
+    """Los recordatorios salen del número del asistente (7014), nunca del de partes.
+    Primero texto libre (llega si Alberto ha escrito a ese número en las últimas 24 h); si WhatsApp
+    lo rechaza, la plantilla aprobada desde el mismo número. Si tampoco, queda «fallido» y se
+    reenvía en cuanto Alberto escriba."""
     import ot_respuestas as R
-    return R._enviar(A.ALBERTO, PLANTILLA, {'1': texto_corto}, texto_libre)
+    origen = os.environ.get('ASISTENTE_NUMERO', 'whatsapp:+15554087014')
+    destino = f'whatsapp:+{A.ALBERTO}'
+    cli = R._client()
+
+    def estado(res):
+        time.sleep(4)
+        try:
+            e = R.estado_envio(res['sid'])
+            res['status'] = e['status']
+            if e.get('error_code'):
+                res['error_code'] = e['error_code']
+        except Exception as ex:
+            print(f"No se pudo comprobar el envío {res['sid']}: {ex}", flush=True)
+        return res
+
+    m = cli.messages.create(from_=origen, to=destino, body=texto_libre[:1600])
+    res = estado({'sid': m.sid, 'status': str(m.status), 'origen': origen, 'con_plantilla': False})
+    if res['status'] in ('failed', 'undelivered'):
+        try:
+            sid_pl, est = R._plantilla_aprobada(PLANTILLA)
+            if est == 'approved':
+                m = cli.messages.create(from_=origen, to=destino, content_sid=sid_pl,
+                                        content_variables=json.dumps({'1': str(texto_corto)[:500]}, ensure_ascii=False))
+                res = estado({'sid': m.sid, 'status': str(m.status), 'origen': origen, 'con_plantilla': True})
+        except Exception as ex:
+            res['plantilla_error'] = str(ex)[:200]
+    if res['status'] in ('failed', 'undelivered'):
+        res['ventana_cerrada'] = True
+    return res
 
 
 def _item(cur, iid):
