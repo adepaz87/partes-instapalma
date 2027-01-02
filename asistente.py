@@ -72,6 +72,8 @@ Gestionas su agenda (el tablero «Seguimiento operativo») y sus recordatorios c
 - proyectos: Proyectos
 Cada tarea puede tener una «persona / cliente» (grupo), estado (pendiente, en_curso, hecho), estrella de prioridad, una nota y un recordatorio.
 
+Además tiene una sección de NOTAS: apuntes sueltos numerados (1, 2, 3…; el número de cada nota no cambia) con ideas, datos o cosas que te deja dichas. Si dice «nota», «toma nota», «anota», «apúntate que…» o te cuenta algo para que lo tengas en cuenta, va a notas, no a la agenda. Una tarea es algo que hay que hacer; una nota es algo que hay que saber. Si algo que te pide puede depender de lo que te dejó apuntado, mira las notas. Al crear una nota, di su número.
+
 Cada mensaje de Alberto empieza con la fecha y hora actuales de Canarias entre corchetes. Úsalas para entender «mañana», «el jueves», «en dos horas», etc.
 
 Cómo trabajar:
@@ -86,6 +88,7 @@ Cómo trabajar:
 Cómo responder:
 - En español, corto y claro, como en WhatsApp. Confirma lo que has hecho en una o dos líneas, con un emoji al principio (➕ añadida, ✅ hecha, ⏰ recordatorio, 🗑️ borrada, 📝 nota, ★ prioridad).
 - Para listas usa líneas con números. Negrita con un solo asterisco: *así*. Sin tablas ni títulos con #.
+- Al listar notas, pon su número tal cual: «*4.* texto».
 - Máximo unos 1200 caracteres.
 """
 
@@ -164,6 +167,30 @@ HERRAMIENTAS = [
             'required': ['texto', 'cuando'],
             'additionalProperties': False,
         },
+    },
+    {
+        'name': 'crear_nota',
+        'description': 'Guarda una nota nueva en la sección de notas de Alberto. Devuelve su número.',
+        'input_schema': {'type': 'object', 'properties': {'texto': {'type': 'string'}},
+                         'required': ['texto'], 'additionalProperties': False},
+    },
+    {
+        'name': 'ver_notas',
+        'description': 'Lista las notas (número y texto completo). Con texto, solo las que contienen esas palabras.',
+        'input_schema': {'type': 'object', 'properties': {'texto': {'type': 'string'}}, 'additionalProperties': False},
+    },
+    {
+        'name': 'editar_nota',
+        'description': 'Cambia una nota por su número: nuevo_texto la sustituye; anadir añade una línea con la fecha.',
+        'input_schema': {'type': 'object', 'properties': {
+            'numero': {'type': 'integer'}, 'nuevo_texto': {'type': 'string'}, 'anadir': {'type': 'string'}},
+            'required': ['numero'], 'additionalProperties': False},
+    },
+    {
+        'name': 'borrar_nota',
+        'description': 'Borra una nota por su número (solo si Alberto lo pide).',
+        'input_schema': {'type': 'object', 'properties': {'numero': {'type': 'integer'}},
+                         'required': ['numero'], 'additionalProperties': False},
     },
     {
         'name': 'ver_recordatorios',
@@ -352,7 +379,46 @@ def _anular(cur, e):
     return f"Anulado «{A._corta(r[0], 80)}»", False
 
 
+def _num(e):
+    try:
+        return int(e.get('numero'))
+    except (TypeError, ValueError):
+        return None
+
+
+def _crear_nota(cur, e):
+    import notas as N
+    if not str(e.get('texto') or '').strip():
+        return 'Error: nota vacía.', True
+    return f"Nota {N.crear(cur, e['texto'])} guardada", False
+
+
+def _ver_notas(cur, e):
+    import notas as N
+    filas = N.listar(cur, e.get('texto') or '')
+    if not filas:
+        return 'No hay notas' + (' con eso.' if e.get('texto') else '.')
+    return '\n'.join(f"{num}. ({N._fecha(c)}) {A._corta(t, 600)}" for num, t, c in filas[:80])
+
+
+def _editar_nota(cur, e):
+    import notas as N
+    n = _num(e)
+    if n is None or not (e.get('nuevo_texto') or e.get('anadir')):
+        return 'Error: falta el número o el cambio.', True
+    r = N.editar(cur, n, e.get('nuevo_texto'), e.get('anadir'))
+    return (f'Nota {n} cambiada', False) if r else (f'Error: no existe la nota {n}.', True)
+
+
+def _borrar_nota(cur, e):
+    import notas as N
+    n = _num(e)
+    r = N.borrar(cur, n) if n is not None else None
+    return (f"Nota {n} borrada «{A._corta(r, 80)}»", False) if r else (f'Error: no existe la nota {n}.', True)
+
+
 _FUNCIONES = {
+    'crear_nota': _crear_nota, 'ver_notas': _ver_notas, 'editar_nota': _editar_nota, 'borrar_nota': _borrar_nota,
     'buscar_tareas': _buscar, 'crear_tarea': _crear, 'modificar_tarea': _modificar,
     'borrar_tarea': _borrar, 'crear_recordatorio': _recordatorio,
     'ver_recordatorios': _ver_recordatorios, 'anular_recordatorio': _anular,

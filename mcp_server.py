@@ -95,6 +95,13 @@ TOOLS = [
         'annotations': {'readOnlyHint': True},
     },
     {
+        'name': 'notas',
+        'title': 'Notas de Alberto',
+        'description': 'Notas numeradas que Alberto guarda en el bot (ideas, datos, cosas que deja dichas).',
+        'inputSchema': {'type': 'object', 'properties': {'buscar': {'type': 'string'}}},
+        'annotations': {'readOnlyHint': True},
+    },
+    {
         'name': 'agenda_crear_recordatorio',
         'title': 'Agenda: crear recordatorio',
         'description': 'Programa un recordatorio que el bot enviará a Alberto por WhatsApp. cuando: fecha y hora de Canarias AAAA-MM-DDTHH:MM. item_id opcional (tarea del tablero).',
@@ -708,6 +715,16 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
         r = [{'id': i, 'item_id': it, 'texto': t, 'cuando': R.iso_local(c), 'estado': e} for i, it, t, c, e in filas]
         return {'recordatorios': r, 'total': len(r)}
 
+    def t_notas(args):
+        import notas as N
+        conn = get_db()
+        try:
+            filas = N.listar(conn.cursor(), str(args.get('buscar') or ''))
+        finally:
+            conn.close()
+        r = [{'numero': n, 'texto': t, 'creada': c.isoformat() if c else None} for n, t, c in filas]
+        return {'notas': r, 'total': len(r)}
+
     def t_agenda_crear_rec(args):
         import agenda_bot as A, agenda_recordatorios as R
         texto = str(args.get('texto') or '').strip()
@@ -772,6 +789,7 @@ def crear_mcp_bp(get_db, texto_devolucion_material, nombre_operario):
                 'agenda_sincronizar': t_agenda_sync, 'agenda_cambios_pendientes': t_agenda_cambios,
                 'agenda_marcar_aplicados': t_agenda_marcar,
                 'agenda_recordatorios': t_agenda_recs, 'agenda_crear_recordatorio': t_agenda_crear_rec,
+                'notas': t_notas,
                 'ot_sincronizar': t_ot_sync, 'ot_asignaciones_pendientes': t_ot_asig,
                 'ot_marcar_asignacion': t_ot_marcar}
 

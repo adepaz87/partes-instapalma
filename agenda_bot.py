@@ -104,6 +104,8 @@ def asegurar_tablas():
         R.asegurar_tabla(cur)
         import ot_asignar as OA
         OA.asegurar_tabla(cur)
+        import notas as N
+        N.asegurar_tabla(cur)
         conn.commit()
     finally:
         conn.close()
@@ -192,6 +194,7 @@ AYUDA = (
     "• *buscar palabra* · *hoy* (prioritarios)\n"
     "• *recordatorio 3 mañana 9* · *recuérdame llamar a X el lunes 8:30*\n"
     "• *recordatorios* (ver y *quitar N*)\n"
+    "• *notas* · *nota: texto* · *ver nota 3* · *borrar nota 3*\n"
     "• *lista*: tus urgentes\n"
     "• *ots*: OT sin asignar · *asignar 194 Toño*: asigna una OT\n"
     "• *agenda* resumen · *salir* para volver al bot\n"
@@ -271,6 +274,10 @@ def _resumen(cur, numero):
     recs = R.pendientes(cur)
     if recs:
         lineas.append(f"⏰ {len(recs)} recordatorio(s); el próximo {R.fmt(recs[0][3])}: {_corta(recs[0][2], 50)}")
+    import notas as N
+    n_notas = len(N.listar(cur))
+    if n_notas:
+        lineas.append(f"📝 {n_notas} nota(s): escribe *notas* para verlas")
     lineas.append("\nEscribe el número del bloque, *hoy* para prioritarios, *recordatorios*, *?* ayuda o *salir*.")
     _guardar_sesion(cur, numero, lista=[])
     return '\n'.join(lineas)
@@ -335,6 +342,11 @@ def procesar(numero, texto, en_flujo=False):
         original = str(texto).strip()
         import ot_asignar as OA
         r = OA.orden(numero, original, t)          # «asignar 194 Toño» · «ots»
+        if r is not None:
+            conn.commit()
+            return r
+        import notas as N
+        r = N.orden(cur, original, t)              # «notas» · «nota: …» · «borrar nota 3»
         if r is not None:
             conn.commit()
             return r
