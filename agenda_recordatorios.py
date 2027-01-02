@@ -68,6 +68,22 @@ _RE_HORA = r'(?:a\s+las?\s+)?(\d{1,2})(?:[:.h](\d{2}))?\s*(?:h|horas?)?\s*(am|pm
 
 
 def interpretar_cuando(texto, base=None):
+    """Fecha/hora al final del texto («llamar a Víctor hoy 15:21») o, si no, al principio
+    («hoy 15:21 llamar a Víctor»). Devuelve (datetime con zona, resto del texto) o (None, texto)."""
+    dt, resto = _cuando_final(texto, base)
+    if dt is not None:
+        return dt, resto
+    palabras = str(texto or '').split()
+    for k in range(min(6, len(palabras) - 1), 0, -1):       # el principio más largo que sea solo fecha/hora
+        dt, sobra = _cuando_final(' '.join(palabras[:k]), base)
+        if dt is not None and not str(sobra or '').strip():
+            tarea = re.sub(r'^(?:de|que|a|para)\s+', '', ' '.join(palabras[k:]), flags=re.I).strip(' ,.:')
+            if tarea:
+                return dt, tarea
+    return None, texto
+
+
+def _cuando_final(texto, base=None):
     """Busca una fecha/hora al FINAL del texto. Devuelve (datetime con zona, resto del texto) o (None, texto).
 
     Vale: «hoy 18:30», «mañana 9», «pasado mañana 10:15», «el lunes 8:30», «24/12 10:00»,
@@ -539,7 +555,7 @@ def orden(cur, numero, ses, original, t, en_flujo=False):
         return f"⏰ Te lo recuerdo {fmt(cuando)}: {A._corta(it.get('texto'), 120)}"
 
     # recuérdame <texto> <cuándo>  (recordatorio suelto)
-    m = re.match(r'^\s*(?:recuerdame|recuérdame|recordar|recordatorio:?)\s+(?:que\s+)?(.+)$', original, re.I | re.S)
+    m = re.match(r'^\s*(?:recu[eé]rdame|recu[eé]rdamelo|recordarme|recordármelo|recordarmelo|recu[eé]rda(?:me)?|recordar|av[ií]same|recordatorio:?)\s*:?\s+(?:de\s+|que\s+)?(.+)$', original, re.I | re.S)
     if m and _asistente_activo():
         return None            # lo entiende mejor el asistente (frases libres, varias cosas a la vez)
     if m:
