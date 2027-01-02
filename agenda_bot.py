@@ -194,7 +194,9 @@ AYUDA = (
     "• *recordatorios* (ver y *quitar N*)\n"
     "• *lista*: tus urgentes\n"
     "• *ots*: OT sin asignar · *asignar 194 Toño*: asigna una OT\n"
-    "• *agenda* resumen · *salir* para volver al bot"
+    "• *agenda* resumen · *salir* para volver al bot\n"
+    "💬 También puedes escribirme normal: *recuérdame el jueves a las 10 llamar a Borja*, "
+    "*apunta en Kairos pedir presupuesto*, *qué tengo pendiente de facturación*"
 )
 
 
@@ -344,6 +346,8 @@ def procesar(numero, texto, en_flujo=False):
             else:
                 r = R.orden(cur, numero, None, original, t, en_flujo)
                 if r is None:
+                    r = _asistente(numero, original, t, en_flujo)
+                if r is None:
                     return None
         else:
             r = R.orden(cur, numero, ses, original, t) or _orden(cur, numero, ses, original, t)
@@ -466,7 +470,25 @@ def _orden(cur, numero, ses, original, t):
         return f"{_icono({'estado': estado})} {ESTADOS[estado]}: {_corta(it.get('texto'), 120)}"
 
     _guardar_sesion(cur, numero)
+    r = _asistente(numero, original, t, False, forzar=True)
+    if r:
+        return r
     return "No te he entendido.\n\n" + AYUDA
+
+
+def _asistente(numero, original, t, en_flujo, forzar=False):
+    """Mensaje normal («recuérdame el jueves llamar a Borja»): lo entiende el asistente (Claude).
+    None si no está activo o si el mensaje es para el bot de partes."""
+    try:
+        import asistente as AS
+        if not AS.disponible() or (en_flujo and not forzar):
+            return None
+        if not forzar and AS.parece_del_bot(t):
+            return None
+        return AS.atender(numero, original)
+    except Exception as e:
+        print(f'Asistente: {e}', flush=True)
+        return None
 
 
 def _nueva(cur, numero, ses, texto):

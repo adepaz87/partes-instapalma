@@ -2876,6 +2876,9 @@ def webhook():
     except Exception as _e_agenda:
         print(f'Error en la agenda: {_e_agenda}', flush=True)
         _resp_agenda = None
+    if isinstance(_resp_agenda, str) and _resp_agenda.startswith('\x00'):
+        # El asistente contesta en un mensaje aparte (cuando termina); a Twilio, respuesta vacía.
+        return str(MessagingResponse()) if not use_meta else ('OK', 200)
     if _resp_agenda:
         msg.body(_resp_agenda)
         return str(resp) if not use_meta else ('OK', 200)
