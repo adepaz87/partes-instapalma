@@ -195,7 +195,7 @@ AYUDA = (
     "• *recordatorio 3 mañana 9* · *recuérdame llamar a X el lunes 8:30*\n"
     "• *recordatorios* (ver y *quitar N*)\n"
     "• *notas* · *nota: texto* · *ver nota 3* · *borrar nota 3*\n"
-    "• *lista*: tus urgentes\n"
+    "• *lista*: tus urgentes · *todo*: todas las tareas abiertas\n"
     "• *ots*: OT sin asignar · *asignar 194 Toño*: asigna una OT\n"
     "• *agenda* resumen · *salir* para volver al bot\n"
     "💬 También puedes escribirme normal: *recuérdame el jueves a las 10 llamar a Borja*, "
@@ -242,6 +242,50 @@ def _listar(cur, numero, titulo, lista, cat=None, vacio='Nada abierto aquí.', a
                   "➕ *nueva texto*")
     _guardar_sesion(cur, numero, cat=cat, lista=ids)
     return '\n'.join(lineas)
+
+
+def _todo(cur, numero):
+    """Todas las tareas abiertas de todos los bloques, numeradas seguidas (sirven para «hecho N»).
+    Si no cabe en un WhatsApp, el primer trozo va en la respuesta y el resto en mensajes aparte."""
+    items = _vista(cur)
+    abiertos = _abiertos(items)
+    ids, trozos, lineas = [], [], [f"📋 *Todo lo abierto* ({len(abiertos)})"]
+
+    def poner(linea):
+        nonlocal lineas
+        if sum(len(x) + 1 for x in lineas) + len(linea) > MAX_CHARS - 60:
+            trozos.append('\n'.join(lineas))
+            lineas = []
+        lineas.append(linea)
+
+    for cat, nombre in CATS:
+        lista = _ordenar(_abiertos(items, cat))
+        if not lista:
+            continue
+        poner(f"\n📂 *{nombre}* ({len(lista)})")
+        for it in lista:
+            ids.append(it['id'])
+            g = f" — _{_corta(it['grupo'], 30)}_" if it.get('grupo') else ''
+            estrella = '★ ' if it.get('prioridad') else ''
+            reloj = ' ⏰' if _recordatorio_futuro(it) else ''
+            poner(f"{len(ids)}. {_icono(it)} {estrella}{_corta(it.get('texto'), 80)}{reloj}{g}")
+    if not ids:
+        lineas.append("No tienes nada abierto. 👍")
+    lineas.append("\n_hecho N · curso N · nota N … · borrar N · recordatorio N mañana 9_")
+    trozos.append('\n'.join(lineas))
+    _guardar_sesion(cur, numero, lista=ids)
+    if len(trozos) > 1:
+        total = len(trozos)
+        trozos = [f"{t}\n_({k}/{total})_" for k, t in enumerate(trozos, 1)]
+        resto = trozos[1:]
+
+        def enviar_resto():
+            import asistente as AS
+            for t in resto:
+                time.sleep(3)          # que lleguen en orden, detrás del primero
+                AS._enviar(numero, t)
+        _en_hilo(enviar_resto)
+    return trozos[0]
 
 
 def _recordatorio_futuro(it):
@@ -350,7 +394,10 @@ def procesar(numero, texto, en_flujo=False):
         if r is not None:
             conn.commit()
             return r
-        if t in ('lista', 'lista urgentes', 'urgentes', 'urgente') and (ses is not None or not en_flujo):
+        if t in ('todo', 'lista todo', 'listar todo', 'listado', 'todas', 'todas las tareas', 'ver todo') \
+                and (ses is not None or not en_flujo):
+            r = _todo(cur, numero)
+        elif t in ('lista', 'lista urgentes', 'urgentes', 'urgente') and (ses is not None or not en_flujo):
             r = _orden(cur, numero, ses or {}, original, '1')   # abre Urgentes
         elif ses is None:
             if t in ('agenda', 'mi agenda', 'agenda?'):
