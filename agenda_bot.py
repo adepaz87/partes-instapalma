@@ -287,7 +287,7 @@ AYUDA = (
     "• número o nombre del bloque (o de tu sección): ver tareas abiertas\n"
     "• *hecho 3* · *curso 3* · *pendiente 3*\n"
     "• *prio 3* (marca/quita ★) · *nota 3 texto*\n"
-    "• *ver 3* · *borrar 3*\n"
+    "• *ver 3* · *borrar 3* · varias: *borrar 3, 5, 7* o *hecho 2-4*\n"
     "• *nueva texto* (o *+ texto*) añade al bloque abierto\n"
     "  *nueva Persona: texto* con persona/cliente\n"
     "• *buscar palabra* · *hoy* (prioritarios)\n"
@@ -589,6 +589,12 @@ def _orden(cur, numero, ses, original, t):
     if m:
         return _nueva(cur, numero, ses, m.group(1).strip())
 
+    # varias a la vez: «borrar 9, 10, 11» · «hecho 3 y 5» · «borrar 9-12»
+    m = re.fullmatch(r'(hecho|hecha|terminado|terminada|ok|curso|en curso|empezar|pendiente|reabrir|'
+                     r'prio|prioridad|borrar|borra|eliminar|quitar)\s*:?\s*(\d{1,3}(?:\s*(?:,|y|-|–|al?|\s)\s*\d{1,3})+)\s*\.?', t)
+    if m:
+        return _varias(cur, numero, ses, m.group(1), m.group(2))
+
     m = re.fullmatch(r'(hecho|hecha|terminado|terminada|ok|curso|en curso|empezar|pendiente|reabrir|'
                      r'prio|prioridad|ver|borrar|eliminar|nota)\s+(\d{1,3})(?:\s+(.*))?', t, re.S)
     if m:
@@ -638,6 +644,48 @@ def _orden(cur, numero, ses, original, t):
     if r:
         return r
     return "No te he entendido.\n\n" + AYUDA
+
+
+def _varias(cur, numero, ses, accion, numeros):
+    """La misma orden sobre varios números de la última lista. Los números no se mueven al borrar."""
+    nums = []
+    for a, b in re.findall(r'(\d{1,3})(?:\s*(?:-|–|al?)\s*(\d{1,3}))?', numeros):
+        a, b = int(a), int(b or a)
+        if b < a or b - a > 60:
+            b = a
+        nums += [n for n in range(a, b + 1) if n not in nums]
+    if len(nums) > 60:
+        return "Son demasiadas a la vez (máximo 60)."
+    import agenda_recordatorios as R
+    ahora = _ahora().isoformat(timespec='seconds')
+    hechas, fallos = [], []
+    for n in nums:
+        it, error = _item_por_num(cur, ses, n)
+        if error:
+            fallos.append(n)
+            continue
+        if accion in ('borrar', 'borra', 'eliminar', 'quitar'):
+            _encolar(cur, it['id'], 'borrar', {})
+            R.anular_de_item(cur, it['id'])
+        elif accion in ('prio', 'prioridad'):
+            _encolar(cur, it['id'], 'actualizar', {'prioridad': not it.get('prioridad'), 'actualizado': ahora})
+        else:
+            estado = ('hecho' if accion in ('hecho', 'hecha', 'terminado', 'terminada', 'ok')
+                      else 'en_curso' if accion in ('curso', 'en curso', 'empezar') else 'pendiente')
+            _encolar(cur, it['id'], 'actualizar', {'estado': estado, 'actualizado': ahora})
+            if estado == 'hecho':
+                R.anular_de_item(cur, it['id'])
+        hechas.append(f"{n}. {_corta(it.get('texto'), 70)}")
+    _guardar_sesion(cur, numero)
+    titulo = {'borrar': '🗑️ Borradas', 'borra': '🗑️ Borradas', 'eliminar': '🗑️ Borradas', 'quitar': '🗑️ Borradas',
+              'prio': '★ Prioridad cambiada', 'prioridad': '★ Prioridad cambiada',
+              'curso': '🔵 En curso', 'en curso': '🔵 En curso', 'empezar': '🔵 En curso',
+              'pendiente': '⚪ Pendientes', 'reabrir': '⚪ Pendientes'}.get(accion, '✅ Hechas')
+    lineas = [f"{titulo} ({len(hechas)}):"] + hechas if hechas else []
+    if fallos:
+        lineas.append(f"\n⚠️ No encuentro {', '.join(map(str, fallos))} en la última lista "
+                      "(abre el bloque otra vez o escribe *todo*).")
+    return '\n'.join(lineas).strip()
 
 
 def _asistente(numero, original, t, en_flujo, forzar=False):
