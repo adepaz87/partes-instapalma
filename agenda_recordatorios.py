@@ -540,6 +540,8 @@ def orden(cur, numero, ses, original, t, en_flujo=False):
 
     # recuérdame <texto> <cuándo>  (recordatorio suelto)
     m = re.match(r'^\s*(?:recuerdame|recuérdame|recordar|recordatorio:?)\s+(?:que\s+)?(.+)$', original, re.I | re.S)
+    if m and _asistente_activo():
+        return None            # lo entiende mejor el asistente (frases libres, varias cosas a la vez)
     if m:
         cuando, texto = interpretar_cuando(m.group(1))
         texto = (texto or '').strip()
@@ -582,6 +584,14 @@ def orden(cur, numero, ses, original, t, en_flujo=False):
         _olvidar_ultimo(cur)
         return f"⏰ Pospuesto: te lo recuerdo {fmt(cuando)}."
     return None
+
+
+def _asistente_activo():
+    try:
+        import asistente as AS
+        return AS.disponible()
+    except Exception:
+        return False
 
 
 def _ultimo_reciente(cur, horas=12):
