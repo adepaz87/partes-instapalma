@@ -2872,7 +2872,8 @@ def webhook():
     try:
         import agenda_bot as _agenda
         _en_flujo_agenda = bool(estado) and (estado or {}).get('paso') not in (None, '', 'menu_principal')
-        _resp_agenda = _agenda.procesar(numero, incoming_msg, _en_flujo_agenda)
+        _resp_agenda = _agenda.procesar(numero, incoming_msg, _en_flujo_agenda,
+                                        destino=request.form.get('To', ''))
     except Exception as _e_agenda:
         print(f'Error en la agenda: {_e_agenda}', flush=True)
         _resp_agenda = None

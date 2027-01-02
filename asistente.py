@@ -544,6 +544,34 @@ def _usos(resp):
     return [b for b in resp.content if b.type == 'tool_use']
 
 
+# ---------------------------------------------------------------- solo en su número
+# El asistente solo contesta a lo que Alberto escribe al número del asistente (por defecto el 7014);
+# en el número de partes (2048) la agenda sigue con sus órdenes de siempre.
+NUMERO = os.environ.get('ASISTENTE_NUMERO', 'whatsapp:+15554087014')
+_canal = threading.local()
+
+
+def _digitos(n):
+    return re.sub(r'\D', '', str(n or ''))
+
+
+def fijar_canal(destino):
+    """El número de WhatsApp al que ha llegado el mensaje que se está atendiendo (campo To)."""
+    _canal.v = destino or None
+
+
+def canal():
+    return getattr(_canal, 'v', None)
+
+
+def en_su_numero():
+    return bool(canal()) and _digitos(canal()) == _digitos(NUMERO)
+
+
+def activo_aqui():
+    return disponible() and en_su_numero()
+
+
 def atender(numero, texto):
     """Primera vuelta, síncrona. Devuelve el texto de respuesta, EN_CAMINO o None (que siga el bot)."""
     conn = A._db()
@@ -566,7 +594,7 @@ def atender(numero, texto):
     if any(u.name == 'pasar_al_bot' for u in usos):
         return None
     if resp.stop_reason == 'tool_use' and usos:
-        threading.Thread(target=_continuar, args=(numero, entrada, mensajes, resp), daemon=True).start()
+        threading.Thread(target=_continuar, args=(numero, entrada, mensajes, resp, canal()), daemon=True).start()
         return EN_CAMINO
     respuesta = _texto(resp)
     if resp.stop_reason not in ('end_turn', 'stop_sequence') or not respuesta:
@@ -576,7 +604,7 @@ def atender(numero, texto):
     return respuesta[:1600]
 
 
-def _continuar(numero, entrada, mensajes, resp):
+def _continuar(numero, entrada, mensajes, resp, origen=None):
     respuesta = None
     try:
         for _ in range(MAX_VUELTAS):
@@ -605,13 +633,13 @@ def _continuar(numero, entrada, mensajes, resp):
                      'o vuelve a escribírmelo.')
     else:
         _guardar_turno(entrada, respuesta)
-    _enviar(numero, respuesta)
+    _enviar(numero, respuesta, origen)
 
 
-def _enviar(numero, texto):
+def _enviar(numero, texto, origen=None):
     try:
         import ot_respuestas as OR
-        origen = os.environ.get('TWILIO_WA_NUMBER', 'whatsapp:+19784402048')
+        origen = origen or canal() or os.environ.get('TWILIO_WA_NUMBER', 'whatsapp:+19784402048')
         destino = numero if str(numero).startswith('whatsapp:') else f'whatsapp:+{A._limpio(numero)}'
         OR._client().messages.create(from_=origen, to=destino, body=texto[:1600])
     except Exception as ex:

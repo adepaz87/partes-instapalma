@@ -589,7 +589,7 @@ def orden(cur, numero, ses, original, t, en_flujo=False):
 def _asistente_activo():
     try:
         import asistente as AS
-        return AS.disponible()
+        return AS.activo_aqui()
     except Exception:
         return False
 

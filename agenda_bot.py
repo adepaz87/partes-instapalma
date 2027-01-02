@@ -298,7 +298,7 @@ AYUDA = (
     "• *lista*: tus urgentes · *todo*: todas las tareas abiertas\n"
     "• *ots*: OT sin asignar · *asignar 194 Toño*: asigna una OT\n"
     "• *agenda* resumen · *salir* para volver al bot\n"
-    "💬 También puedes escribirme normal: *recuérdame el jueves a las 10 llamar a Borja*, "
+    "💬 Para hablarme normal, escribe al asistente (+1 555 408 7014): *recuérdame el jueves a las 10 llamar a Borja*, "
     "*apunta en Kairos pedir presupuesto*, *qué tengo pendiente de facturación*"
 )
 
@@ -380,10 +380,11 @@ def _todo(cur, numero):
         resto = trozos[1:]
 
         def enviar_resto():
-            import asistente as AS
             for t in resto:
                 time.sleep(3)          # que lleguen en orden, detrás del primero
-                AS._enviar(numero, t)
+                AS._enviar(numero, t, origen)
+        import asistente as AS
+        origen = AS.canal()            # los trozos salen del mismo número al que escribió
         _en_hilo(enviar_resto)
     return trozos[0]
 
@@ -467,12 +468,18 @@ def _fecha(s):
 
 # ---------------------------------------------------------------- entrada
 
-def procesar(numero, texto, en_flujo=False):
+def procesar(numero, texto, en_flujo=False, destino=None):
     """Devuelve la respuesta si el mensaje es de la agenda, o None para que siga el bot.
 
-    en_flujo: Alberto está a mitad de otra gestión del bot (no se toman «hecha»/«posponer» sueltos)."""
+    en_flujo: Alberto está a mitad de otra gestión del bot (no se toman «hecha»/«posponer» sueltos).
+    destino: número del bot al que escribió (To); el asistente solo contesta en el suyo."""
     if not es_alberto(numero):
         return None
+    try:
+        import asistente as AS
+        AS.fijar_canal(destino)
+    except Exception:
+        pass
     import agenda_recordatorios as R
     _en_hilo(R.entregar_fallidos)
     numero = _limpio(numero)
@@ -693,7 +700,7 @@ def _asistente(numero, original, t, en_flujo, forzar=False):
     None si no está activo o si el mensaje es para el bot de partes."""
     try:
         import asistente as AS
-        if not AS.disponible() or (en_flujo and not forzar):
+        if not AS.activo_aqui() or (en_flujo and not forzar):
             return None
         if not forzar and AS.parece_del_bot(t):
             return None
