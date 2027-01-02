@@ -26,6 +26,7 @@ import agenda_bot as A
 HORA_POR_DEFECTO = 9
 DIAS = {'lunes': 0, 'martes': 1, 'miercoles': 2, 'jueves': 3, 'viernes': 4, 'sabado': 5, 'domingo': 6}
 PLANTILLA = 'recordatorio_agenda'
+PLANTILLA_CORTA = 'recordatorio_corto'
 
 
 def asegurar_tabla(cur):
@@ -260,15 +261,8 @@ def desde_tablero(cur, items):
 # ---------------------------------------------------------------- envío
 
 def _texto_aviso(texto, item):
-    lineas = [f"⏰ *Recordatorio*\n{texto}"]
-    if item:
-        donde = A.CAT_NOMBRE.get(item.get('cat'), '') + (f" › {item['grupo']}" if item.get('grupo') else '')
-        if donde:
-            lineas.append(f"_{donde}_")
-        if item.get('nota'):
-            lineas.append(f"📝 {A._corta(item['nota'], 300)}")
-    lineas.append("\nResponde *hecha* para marcarla o *posponer 1h* (o *posponer mañana 9*).")
-    return '\n'.join(lineas)
+    # Solo el texto: Alberto lo quiere así. Sigue pudiendo responder «hecha» o «posponer 1h».
+    return str(texto or '').strip()
 
 
 def _enviar(texto_libre, texto_corto):
@@ -296,7 +290,9 @@ def _enviar(texto_libre, texto_corto):
     res = estado({'sid': m.sid, 'status': str(m.status), 'origen': origen, 'con_plantilla': False})
     if res['status'] in ('failed', 'undelivered'):
         try:
-            sid_pl, est = R._plantilla_aprobada(PLANTILLA)
+            sid_pl, est = R._plantilla_aprobada(PLANTILLA_CORTA)      # «Recordatorio: …»
+            if est != 'approved':
+                sid_pl, est = R._plantilla_aprobada(PLANTILLA)       # la larga, mientras la corta no esté aprobada
             if est == 'approved':
                 m = cli.messages.create(from_=origen, to=destino, content_sid=sid_pl,
                                         content_variables=json.dumps({'1': str(texto_corto)[:500]}, ensure_ascii=False))
