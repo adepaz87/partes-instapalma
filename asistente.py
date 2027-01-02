@@ -70,6 +70,7 @@ Gestionas su agenda (el tablero «Seguimiento operativo») y sus recordatorios c
 - operativo: Pendientes por persona
 - administracion: Administración
 - proyectos: Proyectos
+Además Alberto puede crear sus propias secciones (claves que empiezan por x-); si tiene alguna, van al principio de su mensaje. Si pide crear una sección nueva, usa crear_seccion.
 Cada tarea puede tener una «persona / cliente» (grupo), estado (pendiente, en_curso, hecho), estrella de prioridad, una nota y un recordatorio.
 
 Además tiene una sección de NOTAS: apuntes sueltos numerados (1, 2, 3…; el número de cada nota no cambia) con ideas, datos o cosas que te deja dichas. Si dice «nota», «toma nota», «anota», «apúntate que…» o te cuenta algo para que lo tengas en cuenta, va a notas, no a la agenda. Una tarea es algo que hay que hacer; una nota es algo que hay que saber. Si algo que te pide puede depender de lo que te dejó apuntado, mira las notas. Al crear una nota, di su número.
@@ -92,7 +93,13 @@ Cómo responder:
 - Máximo unos 1200 caracteres.
 """
 
-_CATS = [c for c, _ in A.CATS]
+_CATS_BASE = [c for c, _ in A.CATS_BASE]
+_DESC_BLOQUE = ('Clave del bloque: ' + ', '.join(_CATS_BASE) +
+                ', o la clave (x-…) de una sección propia de Alberto, que van en la línea «Secciones propias» de su mensaje.')
+
+
+def _cats():
+    return [c for c, _ in A.CATS]          # fijos + propios (A.cargar_secciones los pone al día)
 
 HERRAMIENTAS = [
     {
@@ -106,7 +113,7 @@ HERRAMIENTAS = [
         'input_schema': {
             'type': 'object',
             'properties': {
-                'bloque': {'type': 'string', 'enum': _CATS + ['todos'], 'description': 'Bloque a mirar; «todos» por defecto.'},
+                'bloque': {'type': 'string', 'description': 'Bloque a mirar; «todos» por defecto. ' + _DESC_BLOQUE},
                 'texto': {'type': 'string', 'description': 'Palabras a buscar en el texto, la persona/cliente o la nota (sin distinguir tildes ni mayúsculas).'},
                 'solo_prioritarias': {'type': 'boolean'},
                 'incluir_hechas': {'type': 'boolean', 'description': 'Incluir también las ya hechas (por defecto no).'},
@@ -121,7 +128,7 @@ HERRAMIENTAS = [
             'type': 'object',
             'properties': {
                 'texto': {'type': 'string', 'description': 'La tarea, breve, empezando por mayúscula.'},
-                'bloque': {'type': 'string', 'enum': _CATS},
+                'bloque': {'type': 'string', 'description': _DESC_BLOQUE},
                 'persona_cliente': {'type': 'string', 'description': 'Persona o cliente al que se refiere, si lo hay.'},
                 'prioritaria': {'type': 'boolean'},
                 'nota': {'type': 'string'},
@@ -141,12 +148,24 @@ HERRAMIENTAS = [
                 'prioritaria': {'type': 'boolean'},
                 'anadir_nota': {'type': 'string', 'description': 'Texto que se añade al final de la nota, con la fecha.'},
                 'nuevo_texto': {'type': 'string'},
-                'bloque': {'type': 'string', 'enum': _CATS},
+                'bloque': {'type': 'string', 'description': _DESC_BLOQUE},
                 'persona_cliente': {'type': 'string'},
             },
             'required': ['id'],
             'additionalProperties': False,
         },
+    },
+    {
+        'name': 'crear_seccion',
+        'description': 'Crea una sección (bloque) nueva en la agenda, además de los 7 fijos, y devuelve su clave. Solo si Alberto lo pide.',
+        'input_schema': {'type': 'object', 'properties': {'nombre': {'type': 'string'}},
+                         'required': ['nombre'], 'additionalProperties': False},
+    },
+    {
+        'name': 'borrar_seccion',
+        'description': 'Borra una sección propia (clave x-…) que no tenga tareas abiertas. Los 7 bloques fijos no se pueden borrar.',
+        'input_schema': {'type': 'object', 'properties': {'clave': {'type': 'string'}},
+                         'required': ['clave'], 'additionalProperties': False},
     },
     {
         'name': 'borrar_tarea',
@@ -244,7 +263,7 @@ def _buscar(cur, e):
         palabras = q.split()
         items = [i for i in items
                  if all(p in A._norm(f"{i.get('texto')} {i.get('grupo') or ''} {i.get('nota') or ''}") for p in palabras)]
-    orden = {c: k for k, c in enumerate(_CATS)}
+    orden = {c: k for k, c in enumerate(_cats())}
     items = sorted(A._ordenar(items), key=lambda i: orden.get(i.get('cat'), 9))
     if not items:
         return 'Ninguna tarea encaja.'
@@ -272,7 +291,7 @@ def _grupo(cur, cat, grupo):
 def _crear(cur, e):
     texto = str(e.get('texto') or '').strip()
     cat = e.get('bloque')
-    if not texto or cat not in _CATS:
+    if not texto or cat not in _cats():
         return 'Error: faltan texto o bloque válido.', True
     ahora = A._ahora()
     grupo, orden = _grupo(cur, cat, e.get('persona_cliente'))
@@ -302,7 +321,7 @@ def _modificar(cur, e):
         cambios['nota'] = (f"{it['nota']}\n{nueva}" if it.get('nota') else nueva)[:2000]
     if e.get('nuevo_texto'):
         cambios['texto'] = str(e['nuevo_texto']).strip()[:500]
-    cat = e.get('bloque') if e.get('bloque') in _CATS else it.get('cat')
+    cat = e.get('bloque') if e.get('bloque') in _cats() else it.get('cat')
     if cat != it.get('cat'):
         cambios['cat'] = cat
         cambios['n'] = 1000 if cat == 'urgente' else None
@@ -379,6 +398,19 @@ def _anular(cur, e):
     return f"Anulado «{A._corta(r[0], 80)}»", False
 
 
+def _crear_seccion(cur, e):
+    try:
+        clave, nombre, nueva = A.crear_seccion(cur, e.get('nombre'))
+    except ValueError:
+        return 'Error: nombre no válido.', True
+    return (f'Sección «{nombre}» creada, clave={clave}' if nueva else f'Ya existía la sección «{nombre}», clave={clave}'), False
+
+
+def _borrar_seccion(cur, e):
+    r = A.borrar_seccion(cur, str(e.get('clave') or ''))
+    return (r, True) if r.startswith('⚠️') else (f'Sección «{r}» borrada', False)
+
+
 def _num(e):
     try:
         return int(e.get('numero'))
@@ -418,6 +450,7 @@ def _borrar_nota(cur, e):
 
 
 _FUNCIONES = {
+    'crear_seccion': _crear_seccion, 'borrar_seccion': _borrar_seccion,
     'crear_nota': _crear_nota, 'ver_notas': _ver_notas, 'editar_nota': _editar_nota, 'borrar_nota': _borrar_nota,
     'buscar_tareas': _buscar, 'crear_tarea': _crear, 'modificar_tarea': _modificar,
     'borrar_tarea': _borrar, 'crear_recordatorio': _recordatorio,
@@ -434,6 +467,7 @@ def _ejecutar(nombre, entrada):
     conn = A._db()
     try:
         cur = conn.cursor()
+        A.cargar_secciones(cur)
         r = fn(cur, entrada)
         conn.commit()
         return r if isinstance(r, tuple) else (r, False)
@@ -514,10 +548,13 @@ def atender(numero, texto):
     """Primera vuelta, síncrona. Devuelve el texto de respuesta, EN_CAMINO o None (que siga el bot)."""
     conn = A._db()
     try:
-        hist = _historial(conn.cursor())
+        cur = conn.cursor()
+        hist = _historial(cur)
+        propias = A._secciones(cur)
     finally:
         conn.close()
-    entrada = f'[{_ahora_txt()}] {texto}'
+    secs = ('[Secciones propias: ' + ', '.join(f"{x['nombre']} (clave {x['clave']})" for x in propias) + '] ') if propias else ''
+    entrada = f'[{_ahora_txt()}] {secs}{texto}'
     mensajes = [{'role': m['role'], 'content': m['content']} for m in hist]
     mensajes.append({'role': 'user', 'content': entrada})
     try:

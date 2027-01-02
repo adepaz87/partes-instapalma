@@ -34,6 +34,7 @@ MAX_CHARS = 1450
 CATS = [('urgente', 'Urgentes'), ('facturacion', 'Facturación'), ('pagos', 'Pagos'),
         ('obras', 'Obras'), ('operativo', 'Pendientes por persona'),
         ('administracion', 'Administración'), ('proyectos', 'Proyectos')]
+CATS_BASE = list(CATS)
 CAT_NOMBRE = dict(CATS)
 ESTADOS = {'pendiente': 'Pendiente', 'en_curso': 'En curso', 'hecho': 'Hecho'}
 _SIN_TILDES = str.maketrans('áéíóúüñÁÉÍÓÚÜÑ', 'aeiouunAEIOUUN')
@@ -46,6 +47,104 @@ _ALIAS_CAT = {
     'administracion': 'administracion', 'admin': 'administracion',
     'proyectos': 'proyectos', 'proyecto': 'proyectos',
 }
+
+
+# ---------------------------------------------------------------- secciones propias
+
+def _secciones(cur):
+    """Secciones que Alberto ha creado desde el bot: [{'clave': 'x-…', 'nombre': '…'}]."""
+    cur.execute("SELECT valor FROM agenda_meta WHERE clave = 'secciones'")
+    r = cur.fetchone()
+    return [x for x in (r[0] if r and isinstance(r[0], list) else []) if x.get('clave') and x.get('nombre')]
+
+
+def cargar_secciones(cur):
+    """Pone al día CATS, CAT_NOMBRE y los alias con las secciones propias (se llama en cada mensaje)."""
+    extra = [(x['clave'], x['nombre']) for x in _secciones(cur)]
+    CATS[:] = CATS_BASE + extra
+    CAT_NOMBRE.clear()
+    CAT_NOMBRE.update(dict(CATS))
+    for k in [k for k, v in _ALIAS_CAT.items() if v.startswith('x-')]:
+        del _ALIAS_CAT[k]
+    for clave, nombre in extra:
+        _ALIAS_CAT.setdefault(_norm(nombre), clave)
+
+
+def _guardar_secciones(cur, lista):
+    cur.execute("""INSERT INTO agenda_meta (clave, valor) VALUES ('secciones', %s)
+                   ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor""", (json.dumps(lista, ensure_ascii=False),))
+    cargar_secciones(cur)
+
+
+def crear_seccion(cur, nombre):
+    """Devuelve (clave, nombre, nueva). La cola le avisa al tablero para que añada la pestaña."""
+    nombre = re.sub(r'\s+', ' ', str(nombre or '')).strip(' .:«»"')[:40]
+    if len(nombre) < 2:
+        raise ValueError('nombre demasiado corto')
+    cargar_secciones(cur)
+    for clave, n in CATS:
+        if _norm(n) == _norm(nombre) or _ALIAS_CAT.get(_norm(nombre)) == clave:
+            return clave, n, False
+    base = 'x-' + (re.sub(r'[^a-z0-9]+', '-', _norm(nombre)).strip('-')[:30] or 'seccion')
+    clave, k = base, 2
+    while clave in CAT_NOMBRE:
+        clave, k = f'{base}-{k}', k + 1
+    nombre = nombre[0].upper() + nombre[1:]
+    lista = _secciones(cur) + [{'clave': clave, 'nombre': nombre}]
+    _guardar_secciones(cur, lista)
+    _encolar(cur, 'sec-' + clave, 'seccion', {'clave': clave, 'nombre': nombre})
+    return clave, nombre, True
+
+
+def borrar_seccion(cur, clave):
+    """Solo secciones propias y vacías. Devuelve el nombre o un texto de error que empieza por ⚠️."""
+    lista = _secciones(cur)
+    sec = next((x for x in lista if x['clave'] == clave), None)
+    if not sec:
+        return '⚠️ Esa sección no es tuya: los 7 bloques fijos no se pueden borrar.'
+    n = len(_abiertos(_vista(cur), clave))
+    if n:
+        return f"⚠️ «{sec['nombre']}» tiene {n} tarea(s) abiertas. Márcalas como hechas, bórralas o muévelas antes."
+    _guardar_secciones(cur, [x for x in lista if x['clave'] != clave])
+    _encolar(cur, 'sec-' + clave, 'seccion', {'clave': clave, 'nombre': sec['nombre'], 'borrar': True})
+    return sec['nombre']
+
+
+def _orden_secciones(cur, numero, original, t):
+    if t in ('secciones', 'bloques', 'mis secciones'):
+        cargar_secciones(cur)
+        lineas = ["🗂️ *Secciones*"]
+        items = _vista(cur)
+        for k, (c, nombre) in enumerate(CATS, 1):
+            propia = ' _(tuya)_' if c.startswith('x-') else ''
+            lineas.append(f"*{k}*. {nombre}: {len(_abiertos(items, c))}{propia}")
+        lineas.append("\n_nueva sección Nombre · borrar sección N · escribe el número para abrirla_")
+        return '\n'.join(lineas)
+    m = re.match(r'^\s*(?:nueva|crear|crea|añadir|anadir)\s+(?:secci[oó]n|bloque|apartado)\s*:?\s+(.+)$', original, re.I | re.S) or \
+        re.match(r'^\s*(?:secci[oó]n|bloque)\s+nuev[oa]\s*:?\s+(.+)$', original, re.I | re.S)
+    if m:
+        try:
+            clave, nombre, nueva = crear_seccion(cur, m.group(1))
+        except ValueError:
+            return "Dime el nombre: *nueva sección Kairos*"
+        k = [c for c, _ in CATS].index(clave) + 1
+        _guardar_sesion(cur, numero, cat=clave, lista=[])
+        if not nueva:
+            return f"La sección *{nombre}* ya existe (es la *{k}*)."
+        return (f"🗂️ Sección *{nombre}* creada (número *{k}*).\n"
+                f"Ya estás dentro: añade tareas con *nueva texto*. Para abrirla otro día, escribe *{nombre.lower()}*.")
+    if _ALIAS_CAT.get(t, '').startswith('x-'):          # el nombre de una sección propia la abre
+        return _orden(cur, numero, _sesion(cur, numero) or {}, original, t)
+    m = re.fullmatch(r'(?:borrar|borra|quitar|eliminar) (?:la )?(?:seccion|bloque) (.+)', t)
+    if m:
+        cargar_secciones(cur)
+        arg = m.group(1).strip()
+        clave = CATS[int(arg) - 1][0] if arg.isdigit() and 1 <= int(arg) <= len(CATS) else _ALIAS_CAT.get(arg)
+        if not clave:
+            return "No encuentro esa sección. Escribe *secciones* para verlas con su número."
+        r = borrar_seccion(cur, clave)
+        return r if r.startswith('⚠️') else f"🗑️ Sección *{r}* borrada."
+    return None
 
 
 def _db():
@@ -185,7 +284,7 @@ def _cerrar_sesion(cur, numero):
 
 AYUDA = (
     "📒 *Agenda* (solo tú la ves)\n"
-    "• *1*-*7* o el nombre del bloque: ver tareas abiertas\n"
+    "• número o nombre del bloque (o de tu sección): ver tareas abiertas\n"
     "• *hecho 3* · *curso 3* · *pendiente 3*\n"
     "• *prio 3* (marca/quita ★) · *nota 3 texto*\n"
     "• *ver 3* · *borrar 3*\n"
@@ -194,6 +293,7 @@ AYUDA = (
     "• *buscar palabra* · *hoy* (prioritarios)\n"
     "• *recordatorio 3 mañana 9* · *recuérdame llamar a X el lunes 8:30*\n"
     "• *recordatorios* (ver y *quitar N*)\n"
+    "• *secciones* · *nueva sección Nombre* · *borrar sección N*\n"
     "• *notas* · *nota: texto* · *ver nota 3* · *borrar nota 3*\n"
     "• *lista*: tus urgentes · *todo*: todas las tareas abiertas\n"
     "• *ots*: OT sin asignar · *asignar 194 Toño*: asigna una OT\n"
@@ -382,8 +482,13 @@ def procesar(numero, texto, en_flujo=False):
     conn = _db()
     try:
         cur = conn.cursor()
+        cargar_secciones(cur)
         ses = _sesion(cur, numero)
         original = str(texto).strip()
+        r = _orden_secciones(cur, numero, original, t)   # «nueva sección …» · «secciones»
+        if r is not None:
+            conn.commit()
+            return r
         import ot_asignar as OA
         r = OA.orden(numero, original, t)          # «asignar 194 Toño» · «ots»
         if r is not None:
@@ -432,7 +537,7 @@ def _en_hilo(fn):
 def _item_por_num(cur, ses, n):
     lista = ses.get('lista') or []
     if not (1 <= n <= len(lista)):
-        return None, ("No tengo la tarea %d en la última lista. Abre un bloque (*1*-*7*) "
+        return None, ("No tengo la tarea %d en la última lista. Abre un bloque (*agenda* y su número) o *todo*, "
                       "y usa el número que sale delante." % n)
     iid = lista[n - 1]
     if str(iid).startswith('r:'):
@@ -455,7 +560,7 @@ def _orden(cur, numero, ses, original, t):
 
     # bloque por número o nombre
     cat = None
-    if re.fullmatch(r'[1-7]', t):
+    if re.fullmatch(r'\d{1,2}', t) and 1 <= int(t) <= len(CATS):
         cat = CATS[int(t) - 1][0]
     elif t in _ALIAS_CAT:
         cat = _ALIAS_CAT[t]
